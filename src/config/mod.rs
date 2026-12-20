@@ -48,7 +48,7 @@ impl Default for NvrConfig {
 }
 
 /// Root persisted application configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub nvr: NvrConfig,
     pub active_preset_index: usize,

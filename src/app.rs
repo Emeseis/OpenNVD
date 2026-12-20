@@ -2,7 +2,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui::{self, Align2, Color32, FontId, Key, Modifiers, Rect, RichText, Stroke, StrokeKind};
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, RichText, Stroke, StrokeKind};
 use eframe::glow;
 use tracing::{error, info};
 
@@ -10,7 +10,9 @@ use crate::config::AppConfig;
 use crate::config::preset::{AspectRatioMode, LayoutKind, Preset, SlotAssignment, StreamProfile};
 use crate::nvr::{ChannelInfo, SystemInfo, build_live_rtsp_url, client::NvrClient};
 use crate::player::{self, PlaybackStatus, PlayerManager, StreamRequest};
-use crate::ui::layout::{compute_slot_rects, fit_aspect_ratio};
+use crate::ui::layout::{
+    DividerAxis, LayoutDivider, SplitRatios, clamp_split_ratio, compute_layout, fit_aspect_ratio,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -294,6 +296,8 @@ impl OpenNvdApp {
                         });
 
                     if layout_changed {
+                        preset.split_x = None;
+                        preset.split_y = None;
                         self.maximized_slot = None;
                         self.ensure_active_preset_slots();
                     }
@@ -804,6 +808,75 @@ impl OpenNvdApp {
         }
     }
 
+    fn draw_layout_divider(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        divider: LayoutDivider,
+        divider_idx: usize,
+    ) {
+        let hit_rect = divider.rect.expand(2.0);
+        let response = ui
+            .interact(
+                hit_rect,
+                ui.scope_id().with(("layout_divider", divider_idx)),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_text("Drag to resize · Double-click to reset");
+
+        if response.hovered() || response.dragged() {
+            let cursor = match divider.axis {
+                DividerAxis::Vertical => CursorIcon::ResizeHorizontal,
+                DividerAxis::Horizontal => CursorIcon::ResizeVertical,
+            };
+            ui.ctx().set_cursor_icon(cursor);
+        }
+
+        if response.double_clicked() {
+            if let Some(preset) = self.config.active_preset_mut() {
+                match divider.axis {
+                    DividerAxis::Vertical => preset.split_x = None,
+                    DividerAxis::Horizontal => preset.split_y = None,
+                }
+            }
+        } else if response.dragged()
+            && divider.span_size > 1.0
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let pos = match divider.axis {
+                DividerAxis::Vertical => pointer.x,
+                DividerAxis::Horizontal => pointer.y,
+            };
+            let ratio = clamp_split_ratio((pos - divider.span_min) / divider.span_size);
+            if let Some(preset) = self.config.active_preset_mut() {
+                match divider.axis {
+                    DividerAxis::Vertical => preset.split_x = Some(ratio),
+                    DividerAxis::Horizontal => preset.split_y = Some(ratio),
+                }
+            }
+        }
+
+        // Draw a subtle centered handle pill inside the gap; highlight on hover/drag.
+        let handle_color = if response.dragged() {
+            Color32::from_rgb(112, 168, 245)
+        } else if response.hovered() {
+            Color32::from_rgb(88, 126, 184)
+        } else {
+            Color32::from_rgb(48, 55, 68)
+        };
+        let handle_rect = match divider.axis {
+            DividerAxis::Vertical => Rect::from_center_size(
+                divider.rect.center(),
+                egui::vec2(2.0, (divider.rect.height() * 0.25).clamp(24.0, 96.0)),
+            ),
+            DividerAxis::Horizontal => Rect::from_center_size(
+                divider.rect.center(),
+                egui::vec2((divider.rect.width() * 0.25).clamp(24.0, 96.0), 2.0),
+            ),
+        };
+        painter.rect_filled(handle_rect, 2.0, handle_color);
+    }
+
     fn draw_live_grid(&mut self, ui: &mut egui::Ui) {
         let Some(preset) = self.config.active_preset().cloned() else {
             ui.centered_and_justified(|ui| {
@@ -834,8 +907,15 @@ impl OpenNvdApp {
             return;
         }
 
-        let slot_rects = compute_slot_rects(available, preset.layout, 8.0);
-        for (idx, slot_rect) in slot_rects.into_iter().enumerate() {
+        let splits = SplitRatios::for_layout(preset.layout, preset.split_x, preset.split_y);
+        let computed = compute_layout(available, preset.layout, 8.0, splits);
+
+        // Process dividers before slot interactions so grabbing a divider always wins cleanly.
+        for (div_idx, divider) in computed.dividers.into_iter().enumerate() {
+            self.draw_layout_divider(ui, &painter, divider, div_idx);
+        }
+
+        for (idx, slot_rect) in computed.slots.into_iter().enumerate() {
             if let Some(slot) = preset.slots.get(idx) {
                 self.draw_camera_slot(
                     ui,

@@ -141,12 +141,18 @@ impl SlotAssignment {
 }
 
 /// User-defined clickable viewing preset.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
     pub layout: LayoutKind,
     pub aspect_ratio: AspectRatioMode,
     pub slots: Vec<SlotAssignment>,
+    /// Optional custom vertical divider fraction (0.15..=0.85, left column width ratio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_x: Option<f32>,
+    /// Optional custom horizontal divider fraction (0.15..=0.85, top row height ratio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_y: Option<f32>,
 }
 
 impl Preset {
@@ -162,6 +168,8 @@ impl Preset {
                     SlotAssignment::new(2, StreamProfile::Extra),
                     SlotAssignment::new(3, StreamProfile::Extra),
                 ],
+                split_x: None,
+                split_y: None,
             },
             Self {
                 name: "All 4 (2x2 Grid)".to_owned(),
@@ -173,12 +181,16 @@ impl Preset {
                     SlotAssignment::new(3, StreamProfile::Extra),
                     SlotAssignment::new(4, StreamProfile::Extra),
                 ],
+                split_x: None,
+                split_y: None,
             },
             Self {
                 name: "Camera 1 (Full 16:9)".to_owned(),
                 layout: LayoutKind::Single,
                 aspect_ratio: AspectRatioMode::SixteenByNine,
                 slots: vec![SlotAssignment::new(1, StreamProfile::Main)],
+                split_x: None,
+                split_y: None,
             },
             Self {
                 name: "Cameras 1 & 2".to_owned(),
@@ -188,6 +200,8 @@ impl Preset {
                     SlotAssignment::new(1, StreamProfile::Main),
                     SlotAssignment::new(2, StreamProfile::Main),
                 ],
+                split_x: None,
+                split_y: None,
             },
         ]
     }
