@@ -1,5 +1,6 @@
 pub mod client;
 pub mod datetime;
+pub mod rtsp_proxy;
 
 use url::Url;
 

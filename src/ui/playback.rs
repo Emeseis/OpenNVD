@@ -11,6 +11,7 @@ use crate::nvr::client::NvrClient;
 use crate::nvr::datetime::{
     SimpleDate, SimpleDateTime, days_in_month, format_clock_hms, format_duration_hms,
 };
+use crate::nvr::rtsp_proxy::RtspScaleProxy;
 use crate::nvr::{ChannelInfo, RecordingKind, RecordingSegment, build_playback_rtsp_url};
 use crate::player::{PlaybackPlayer, PlaybackStatus};
 use crate::ui::layout::fit_aspect_ratio;
@@ -110,9 +111,11 @@ pub struct RecordingsState {
     active_segment_idx: Option<usize>,
     active_clip_start_sec: u32,
     aspect_ratio: AspectRatioMode,
+    selected_speed: f64,
     auto_next: bool,
     timeline_zoom: TimelineZoom,
     timeline_window_start: f32,
+    rtsp_proxy: Option<RtspScaleProxy>,
     search_rx: Option<Receiver<RecordingSearchOutcome>>,
 }
 
@@ -132,9 +135,11 @@ impl RecordingsState {
             active_segment_idx: None,
             active_clip_start_sec: 0,
             aspect_ratio: AspectRatioMode::SixteenByNine,
+            selected_speed: 1.0,
             auto_next: true,
             timeline_zoom: TimelineZoom::Hours24,
             timeline_window_start: 0.0,
+            rtsp_proxy: None,
             search_rx: None,
         }
     }
@@ -251,6 +256,36 @@ impl RecordingsState {
             .collect()
     }
 
+    fn build_playback_url_for_speed(
+        &mut self,
+        nvr: &NvrConfig,
+        channel: u8,
+        start_str: &str,
+        end_str: &str,
+    ) -> Result<String, String> {
+        if self.selected_speed > 1.05 {
+            if self.rtsp_proxy.is_none() {
+                match RtspScaleProxy::start(nvr.host.clone(), nvr.rtsp_port, self.selected_speed) {
+                    Ok(proxy) => self.rtsp_proxy = Some(proxy),
+                    Err(err) => return Err(format!("Failed to start local RTSP proxy: {err}")),
+                }
+            }
+            if let Some(proxy) = &self.rtsp_proxy {
+                proxy.configure(nvr.host.clone(), nvr.rtsp_port, self.selected_speed);
+                let mut proxied_nvr = nvr.clone();
+                proxied_nvr.host = "127.0.0.1".to_owned();
+                proxied_nvr.rtsp_port = proxy.local_port();
+                return build_playback_rtsp_url(&proxied_nvr, channel, start_str, end_str, true)
+                    .map(Into::into)
+                    .map_err(|err| format!("Invalid proxied playback URL: {err}"));
+            }
+        }
+
+        build_playback_rtsp_url(nvr, channel, start_str, end_str, true)
+            .map(Into::into)
+            .map_err(|err| format!("Invalid playback URL: {err}"))
+    }
+
     fn play_segment(
         &mut self,
         seg_idx: usize,
@@ -274,15 +309,16 @@ impl RecordingsState {
         let end_str = seg.end.format_rtsp();
         let expected_dur = seg_end_sec.saturating_sub(start_dt.seconds_of_day()).max(1) as f64;
 
-        match build_playback_rtsp_url(nvr, seg.channel, &start_str, &end_str, true) {
+        match self.build_playback_url_for_speed(nvr, seg.channel, &start_str, &end_str) {
             Ok(url) => {
                 self.active_segment_idx = Some(seg_idx);
                 self.active_clip_start_sec = start_dt.seconds_of_day();
                 self.center_timeline_on(self.active_clip_start_sec as f32);
-                player.load(url.into(), expected_dur);
+                player.set_speed(self.selected_speed);
+                player.load(url, expected_dur);
             }
             Err(err) => {
-                self.error = Some(format!("Invalid playback URL: {err}"));
+                self.error = Some(err);
             }
         }
     }
@@ -811,15 +847,31 @@ impl RecordingsState {
 
             ui.separator();
             ui.label(RichText::new("Speed:").small().weak());
+            let mut new_speed: Option<f64> = None;
             for spd in SPEEDS {
-                let is_cur = (telemetry.speed - spd).abs() < 0.05;
+                let is_cur = (self.selected_speed - spd).abs() < 0.05;
                 let txt = if spd.fract() == 0.0 {
                     format!("{spd:.0}x")
                 } else {
                     format!("{spd:.1}x")
                 };
                 if ui.selectable_label(is_cur, txt).clicked() {
-                    player.set_speed(spd);
+                    new_speed = Some(spd);
+                }
+            }
+            if let Some(spd) = new_speed {
+                let prev_speed = self.selected_speed;
+                self.selected_speed = spd;
+                player.set_speed(spd);
+                // Switching into, out of, or between >1x speeds re-issues RTSP PLAY with the
+                // matching `Scale:` header from the current timestamp so the NVR paces smoothly.
+                let needs_scale_reopen =
+                    (prev_speed > 1.05 || spd > 1.05) && (prev_speed - spd).abs() > 0.05;
+                if needs_scale_reopen && let Some(seg_idx) = self.active_segment_idx {
+                    let resume_sec = self
+                        .active_clip_start_sec
+                        .saturating_add(telemetry.time_pos.max(0.0) as u32);
+                    self.play_segment(seg_idx, Some(resume_sec), nvr, player);
                 }
             }
 
