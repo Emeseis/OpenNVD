@@ -2,7 +2,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, RichText, Stroke, StrokeKind};
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, RichText, Stroke, StrokeKind,
+};
 use eframe::glow;
 use tracing::{error, info};
 
@@ -29,11 +31,43 @@ enum NvrProbeOutcome {
 }
 
 enum SlotContextAction {
-    SetAspect(Option<AspectRatioMode>),
+    SetAspect(AspectRatioMode),
     SetStream(StreamProfile),
     SetChannel(u8),
     ToggleMaximize,
     Reconnect,
+}
+
+enum PresetContextAction {
+    Edit(usize),
+    Duplicate(usize),
+    Delete(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewPresetMode {
+    FromLayout,
+    CloneExisting,
+}
+
+struct NewPresetDialog {
+    name: String,
+    mode: NewPresetMode,
+    layout: LayoutKind,
+    default_aspect: AspectRatioMode,
+    clone_source_idx: usize,
+}
+
+struct EditPresetDialog {
+    preset_index: usize,
+    name: String,
+    layout: LayoutKind,
+    apply_aspect_all: Option<AspectRatioMode>,
+}
+
+struct DeletedPresetUndo {
+    index: usize,
+    preset: Preset,
 }
 
 pub struct OpenNvdApp {
@@ -45,7 +79,9 @@ pub struct OpenNvdApp {
     system_info: Option<SystemInfo>,
     status_message: String,
     show_settings: bool,
-    new_preset_name: String,
+    new_preset_dialog: Option<NewPresetDialog>,
+    edit_preset_dialog: Option<EditPresetDialog>,
+    deleted_preset_undo: Option<DeletedPresetUndo>,
     maximized_slot: Option<usize>,
     player: PlayerManager,
     probe_rx: Option<Receiver<NvrProbeOutcome>>,
@@ -81,7 +117,9 @@ impl OpenNvdApp {
             system_info: None,
             status_message: mpv_status,
             show_settings: false,
-            new_preset_name: String::new(),
+            new_preset_dialog: None,
+            edit_preset_dialog: None,
+            deleted_preset_undo: None,
             maximized_slot: None,
             player,
             probe_rx: None,
@@ -102,21 +140,21 @@ impl OpenNvdApp {
             .unwrap_or_else(|| format!("CH{channel}"))
     }
 
-    fn presets_dirty(&self) -> bool {
-        self.config.presets != self.saved_config.presets
-            || self.config.active_preset_index != self.saved_config.active_preset_index
+    fn is_preset_dirty(&self, index: usize) -> bool {
+        self.config.presets.get(index) != self.saved_config.presets.get(index)
     }
 
     fn active_preset_dirty(&self) -> bool {
-        self.config.active_preset() != self.saved_config.presets.get(self.config.active_preset_index)
+        self.is_preset_dirty(self.config.active_preset_index)
     }
 
-    fn save_config(&mut self) {
-        match self.config.save() {
+    /// Persists `self.saved_config` to disk and updates status messaging.
+    fn persist_saved_config(&mut self, success_message: Option<String>) {
+        match self.saved_config.save() {
             Ok(path) => {
                 info!(?path, "Saved configuration");
-                self.saved_config = self.config.clone();
-                self.status_message = format!("Saved config to {}", path.display());
+                self.status_message = success_message
+                    .unwrap_or_else(|| format!("Saved config to {}", path.display()));
             }
             Err(err) => {
                 error!(%err, "Failed to save configuration");
@@ -125,29 +163,157 @@ impl OpenNvdApp {
         }
     }
 
-    fn undo_preset_changes(&mut self) {
-        self.config.presets = self.saved_config.presets.clone();
-        self.config.active_preset_index = self
-            .saved_config
-            .active_preset_index
-            .min(self.config.presets.len().saturating_sub(1));
-        self.maximized_slot = None;
-        self.ensure_active_preset_slots();
-        self.status_message = "Reverted unsaved preset changes".to_owned();
+    /// Saves the active preset's in-place edits (slots, channels, streams, aspect ratios, dividers).
+    fn save_active_preset(&mut self) {
+        let idx = self.config.active_preset_index;
+        if let Some(active) = self.config.presets.get(idx).cloned() {
+            if let Some(saved_slot) = self.saved_config.presets.get_mut(idx) {
+                *saved_slot = active.clone();
+            }
+            self.saved_config.active_preset_index = idx;
+            let name = active.name;
+            self.persist_saved_config(Some(format!("Saved preset \"{name}\"")));
+        }
     }
 
-    fn move_preset(&mut self, index: usize, delta: isize) {
+    /// Reverts unsaved edits on the active preset back to the last saved state.
+    fn undo_active_preset(&mut self) {
+        let idx = self.config.active_preset_index;
+        if let Some(saved) = self.saved_config.presets.get(idx).cloned()
+            && let Some(current) = self.config.presets.get_mut(idx)
+        {
+            *current = saved;
+            self.maximized_slot = None;
+            self.ensure_active_preset_slots();
+            self.status_message = "Reverted unsaved preset changes".to_owned();
+        }
+    }
+
+    /// Saves NVR connection settings without overwriting unrelated unsaved preset edits.
+    fn save_nvr_settings(&mut self) {
+        self.saved_config.nvr = self.config.nvr.clone();
+        self.persist_saved_config(Some("Saved NVR settings".to_owned()));
+    }
+
+    /// Reorders presets and persists the new order immediately without committing unsaved
+    /// per-preset edits.
+    fn reorder_and_persist_preset(&mut self, index: usize, delta: isize) {
         let target = index as isize + delta;
         if target < 0 || (target as usize) >= self.config.presets.len() {
             return;
         }
         let target = target as usize;
+
         self.config.presets.swap(index, target);
+        if index < self.saved_config.presets.len() && target < self.saved_config.presets.len() {
+            self.saved_config.presets.swap(index, target);
+        }
+
         if self.config.active_preset_index == index {
             self.config.active_preset_index = target;
         } else if self.config.active_preset_index == target {
             self.config.active_preset_index = index;
         }
+        self.saved_config.active_preset_index = self.config.active_preset_index;
+
+        if let Some(dialog) = &mut self.edit_preset_dialog {
+            if dialog.preset_index == index {
+                dialog.preset_index = target;
+            } else if dialog.preset_index == target {
+                dialog.preset_index = index;
+            }
+        }
+
+        self.persist_saved_config(Some("Updated preset order".to_owned()));
+    }
+
+    fn open_new_preset_dialog(&mut self) {
+        let active_idx = self.config.active_preset_index;
+        self.new_preset_dialog = Some(NewPresetDialog {
+            name: String::new(),
+            mode: NewPresetMode::FromLayout,
+            layout: LayoutKind::ThreeFeatured,
+            default_aspect: AspectRatioMode::SixteenByNine,
+            clone_source_idx: active_idx,
+        });
+    }
+
+    fn open_edit_preset_dialog(&mut self, idx: usize) {
+        if let Some(preset) = self.config.presets.get(idx) {
+            self.edit_preset_dialog = Some(EditPresetDialog {
+                preset_index: idx,
+                name: preset.name.clone(),
+                layout: preset.layout,
+                apply_aspect_all: None,
+            });
+        }
+    }
+
+    fn duplicate_preset(&mut self, idx: usize) {
+        let Some(source) = self.config.presets.get(idx).cloned() else {
+            return;
+        };
+        let cloned = Preset {
+            name: format!("{} (Copy)", source.name),
+            ..source
+        };
+        let insert_at = idx + 1;
+        self.config.presets.insert(insert_at, cloned.clone());
+        let saved_insert = insert_at.min(self.saved_config.presets.len());
+        self.saved_config.presets.insert(saved_insert, cloned.clone());
+        self.config.active_preset_index = insert_at;
+        self.saved_config.active_preset_index = insert_at;
+        self.maximized_slot = None;
+        self.persist_saved_config(Some(format!("Duplicated preset \"{}\"", cloned.name)));
+    }
+
+    fn delete_preset(&mut self, idx: usize) {
+        if self.config.presets.len() <= 1 || idx >= self.config.presets.len() {
+            return;
+        }
+
+        let removed = self.config.presets.remove(idx);
+        if idx < self.saved_config.presets.len() {
+            self.saved_config.presets.remove(idx);
+        }
+
+        if self.config.active_preset_index >= self.config.presets.len() {
+            self.config.active_preset_index = self.config.presets.len() - 1;
+        } else if idx < self.config.active_preset_index {
+            self.config.active_preset_index -= 1;
+        }
+        self.saved_config.active_preset_index = self.config.active_preset_index;
+        self.maximized_slot = None;
+
+        if self
+            .edit_preset_dialog
+            .as_ref()
+            .is_some_and(|d| d.preset_index == idx)
+        {
+            self.edit_preset_dialog = None;
+        }
+
+        let deleted_name = removed.name.clone();
+        self.deleted_preset_undo = Some(DeletedPresetUndo {
+            index: idx,
+            preset: removed,
+        });
+        self.persist_saved_config(Some(format!("Deleted preset \"{deleted_name}\"")));
+    }
+
+    fn undo_delete_preset(&mut self) {
+        let Some(undo) = self.deleted_preset_undo.take() else {
+            return;
+        };
+        let insert_at = undo.index.min(self.config.presets.len());
+        let name = undo.preset.name.clone();
+        self.config.presets.insert(insert_at, undo.preset.clone());
+        let saved_insert = insert_at.min(self.saved_config.presets.len());
+        self.saved_config.presets.insert(saved_insert, undo.preset);
+        self.config.active_preset_index = insert_at;
+        self.saved_config.active_preset_index = insert_at;
+        self.maximized_slot = None;
+        self.persist_saved_config(Some(format!("Restored preset \"{name}\"")));
     }
 
     fn start_nvr_probe(&mut self, ctx: egui::Context) {
@@ -201,14 +367,8 @@ impl OpenNvdApp {
     fn ensure_active_preset_slots(&mut self) {
         let max_channels = self.config.nvr.max_channels.max(1);
         if let Some(preset) = self.config.active_preset_mut() {
+            preset.ensure_slot_count(max_channels, AspectRatioMode::SixteenByNine);
             let needed = preset.layout.slot_count();
-            while preset.slots.len() < needed {
-                let next_ch = ((preset.slots.len() as u8) % max_channels) + 1;
-                preset
-                    .slots
-                    .push(SlotAssignment::new(next_ch, StreamProfile::Extra));
-            }
-            preset.slots.truncate(needed);
 
             if let Some(max_idx) = self.maximized_slot
                 && max_idx >= needed
@@ -249,6 +409,8 @@ impl OpenNvdApp {
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        let active_dirty = self.active_preset_dirty();
+
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let toggle_label = if self.sidebar_visible {
@@ -270,41 +432,11 @@ impl OpenNvdApp {
                 ui.selectable_value(&mut self.view_mode, ViewMode::Live, "Live View");
                 ui.selectable_value(&mut self.view_mode, ViewMode::Playback, "Recordings");
 
-                ui.separator();
-
-                if let Some(preset) = self.config.active_preset_mut() {
-                    let mut layout_changed = false;
-                    egui::ComboBox::from_id_salt("layout_selector")
-                        .selected_text(preset.layout.label())
-                        .show_ui(ui, |ui| {
-                            for kind in LayoutKind::ALL {
-                                if ui
-                                    .selectable_value(&mut preset.layout, kind, kind.label())
-                                    .changed()
-                                {
-                                    layout_changed = true;
-                                }
-                            }
-                        });
-
-                    egui::ComboBox::from_id_salt("aspect_selector")
-                        .selected_text(format!("Aspect: {}", preset.aspect_ratio.label()))
-                        .show_ui(ui, |ui| {
-                            for mode in AspectRatioMode::ALL {
-                                ui.selectable_value(&mut preset.aspect_ratio, mode, mode.label());
-                            }
-                        });
-
-                    if layout_changed {
-                        preset.split_x = None;
-                        preset.split_y = None;
+                if self.maximized_slot.is_some() {
+                    ui.separator();
+                    if ui.button("Exit Full Slot").clicked() {
                         self.maximized_slot = None;
-                        self.ensure_active_preset_slots();
                     }
-                }
-
-                if self.maximized_slot.is_some() && ui.button("Exit Full Slot").clicked() {
-                    self.maximized_slot = None;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -317,6 +449,27 @@ impl OpenNvdApp {
                             self.start_nvr_probe(ui.ctx().clone());
                         }
                     }
+
+                    // Contextual Save / Undo shown in top bar when the active preset has unsaved edits,
+                    // so users still see it even when the sidebar is collapsed.
+                    if active_dirty {
+                        ui.separator();
+                        if ui
+                            .button("Undo")
+                            .on_hover_text("Revert unsaved changes to the active preset")
+                            .clicked()
+                        {
+                            self.undo_active_preset();
+                        }
+                        if ui
+                            .button(RichText::new("Save *").strong())
+                            .on_hover_text("Save changes to the active preset")
+                            .clicked()
+                        {
+                            self.save_active_preset();
+                        }
+                    }
+
                     ui.label(RichText::new(&self.status_message).small().weak());
                 });
             });
@@ -330,46 +483,82 @@ impl OpenNvdApp {
 
         egui::Panel::left("sidebar")
             .resizable(true)
-            .default_size(260.0)
+            .default_size(264.0)
             .min_size(220.0)
             .show(ui, |ui| {
-                let presets_dirty = self.presets_dirty();
-
+                // Presets header with "+ New" button
                 ui.horizontal(|ui| {
                     ui.heading("Presets");
-                    if presets_dirty {
-                        ui.label(RichText::new("• unsaved").small().color(Color32::from_rgb(236, 192, 68)));
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("+ New")
+                            .on_hover_text("Create a new preset or clone an existing one")
+                            .clicked()
+                        {
+                            self.open_new_preset_dialog();
+                        }
+                    });
                 });
                 ui.add_space(4.0);
 
+                // Temporary undo banner when a preset was just deleted
+                let mut trigger_undo_delete = false;
+                let mut dismiss_undo_delete = false;
+                if let Some(deleted) = &self.deleted_preset_undo {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(38, 32, 24))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(120, 92, 48)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Deleted \"{}\"", deleted.preset.name))
+                                        .small(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss_undo_delete = true;
+                                        }
+                                        if ui.small_button("Undo").clicked() {
+                                            trigger_undo_delete = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if trigger_undo_delete {
+                    self.undo_delete_preset();
+                } else if dismiss_undo_delete {
+                    self.deleted_preset_undo = None;
+                }
+
+                // Clean preset list (left-click selects, right-click edits/duplicates/deletes, arrows reorder & save immediately)
                 let previous_preset = self.config.active_preset_index;
                 let mut selected = previous_preset;
                 let mut move_op: Option<(usize, isize)> = None;
+                let mut preset_action: Option<PresetContextAction> = None;
                 let preset_count = self.config.presets.len();
 
                 for (idx, preset) in self.config.presets.iter().enumerate() {
                     let is_selected = idx == selected;
                     let is_modified = self.saved_config.presets.get(idx) != Some(preset);
                     let dirty_mark = if is_modified { " *" } else { "" };
-                    let subtitle = format!(
-                        "{} · {}",
-                        preset.layout.label(),
-                        preset.aspect_ratio.label()
-                    );
 
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(idx + 1 < preset_count, egui::Button::new("↓").small())
-                                .on_hover_text("Move preset down")
+                                .on_hover_text("Move preset down (saves immediately)")
                                 .clicked()
                             {
                                 move_op = Some((idx, 1));
                             }
                             if ui
                                 .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                .on_hover_text("Move preset up")
+                                .on_hover_text("Move preset up (saves immediately)")
                                 .clicked()
                             {
                                 move_op = Some((idx, -1));
@@ -380,11 +569,32 @@ impl OpenNvdApp {
                                 |ui| {
                                     let response = ui.selectable_label(
                                         is_selected,
-                                        format!("{}{}\n{}", preset.name, dirty_mark, subtitle),
+                                        format!("{}{}\n{}", preset.name, dirty_mark, preset.layout.label()),
                                     );
                                     if response.clicked() {
                                         selected = idx;
                                     }
+                                    response.context_menu(|ui| {
+                                        ui.label(RichText::new(&preset.name).strong());
+                                        ui.separator();
+                                        if ui.button("Edit…").clicked() {
+                                            preset_action = Some(PresetContextAction::Edit(idx));
+                                            ui.close();
+                                        }
+                                        if ui.button("Duplicate").clicked() {
+                                            preset_action = Some(PresetContextAction::Duplicate(idx));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        let can_delete = preset_count > 1;
+                                        if ui
+                                            .add_enabled(can_delete, egui::Button::new("Delete"))
+                                            .clicked()
+                                        {
+                                            preset_action = Some(PresetContextAction::Delete(idx));
+                                            ui.close();
+                                        }
+                                    });
                                 },
                             );
                         });
@@ -398,86 +608,51 @@ impl OpenNvdApp {
                 }
 
                 if let Some((idx, delta)) = move_op {
-                    self.move_preset(idx, delta);
+                    self.reorder_and_persist_preset(idx, delta);
                 }
 
-                ui.add_space(6.0);
-                if let Some(preset) = self.config.active_preset_mut() {
-                    ui.horizontal(|ui| {
-                        ui.label("Name:");
-                        ui.text_edit_singleline(&mut preset.name);
-                    });
+                if let Some(action) = preset_action {
+                    match action {
+                        PresetContextAction::Edit(idx) => self.open_edit_preset_dialog(idx),
+                        PresetContextAction::Duplicate(idx) => self.duplicate_preset(idx),
+                        PresetContextAction::Delete(idx) => self.delete_preset(idx),
+                    }
                 }
-
-                // Explicit Save / Undo controls for preset edits
-                ui.horizontal(|ui| {
-                    let save_label = if self.active_preset_dirty() || presets_dirty {
-                        "Save *"
-                    } else {
-                        "Save"
-                    };
-                    if ui
-                        .add_enabled(presets_dirty, egui::Button::new(save_label))
-                        .on_hover_text("Save presets and layout changes to config.toml")
-                        .clicked()
-                    {
-                        self.save_config();
-                    }
-                    if ui
-                        .add_enabled(presets_dirty, egui::Button::new("Undo"))
-                        .on_hover_text("Revert unsaved preset changes")
-                        .clicked()
-                    {
-                        self.undo_preset_changes();
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_preset_name)
-                            .hint_text("New preset name")
-                            .desired_width(120.0),
-                    );
-                    if ui.button("Clone").clicked()
-                        && let Some(current) = self.config.active_preset().cloned()
-                    {
-                        let name = if self.new_preset_name.trim().is_empty() {
-                            format!("{} (Copy)", current.name)
-                        } else {
-                            self.new_preset_name.trim().to_owned()
-                        };
-                        self.config.presets.push(Preset { name, ..current });
-                        self.config.active_preset_index = self.config.presets.len() - 1;
-                        self.maximized_slot = None;
-                        self.new_preset_name.clear();
-                    }
-
-                    let can_delete = self.config.presets.len() > 1;
-                    if ui
-                        .add_enabled(can_delete, egui::Button::new("Delete"))
-                        .clicked()
-                    {
-                        self.config.presets.remove(self.config.active_preset_index);
-                        if self.config.active_preset_index >= self.config.presets.len() {
-                            self.config.active_preset_index = self.config.presets.len() - 1;
-                        }
-                        self.maximized_slot = None;
-                    }
-                });
 
                 ui.separator();
-                ui.heading("Slots");
+
+                // Active preset Slots section with contextual Save / Undo
+                let active_dirty = self.active_preset_dirty();
+                ui.horizontal(|ui| {
+                    ui.heading("Slots");
+                    if active_dirty {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Undo")
+                                .on_hover_text("Revert unsaved changes to this preset")
+                                .clicked()
+                            {
+                                self.undo_active_preset();
+                            }
+                            if ui
+                                .small_button(RichText::new("Save *").strong())
+                                .on_hover_text("Save changes to this preset")
+                                .clicked()
+                            {
+                                self.save_active_preset();
+                            }
+                        });
+                    }
+                });
                 ui.add_space(4.0);
 
                 let max_channels = self.config.nvr.max_channels.max(1);
                 if let Some(preset) = self.config.active_preset_mut() {
-                    let preset_aspect = preset.aspect_ratio;
                     for (slot_idx, slot) in preset.slots.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("#{}", slot_idx + 1));
                             egui::ComboBox::from_id_salt(("slot_ch", slot_idx))
-                                .width(68.0)
+                                .width(66.0)
                                 .selected_text(format!("CH {}", slot.channel))
                                 .show_ui(ui, |ui| {
                                     for ch in 1..=max_channels {
@@ -489,7 +664,7 @@ impl OpenNvdApp {
                                     }
                                 });
                             egui::ComboBox::from_id_salt(("slot_stream", slot_idx))
-                                .width(62.0)
+                                .width(60.0)
                                 .selected_text(slot.stream.label())
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
@@ -503,23 +678,14 @@ impl OpenNvdApp {
                                         StreamProfile::Extra.label(),
                                     );
                                 });
-                            let aspect_text = match slot.aspect_ratio {
-                                Some(m) => format!("{}*", m.label()),
-                                None => preset_aspect.label().to_owned(),
-                            };
                             egui::ComboBox::from_id_salt(("slot_aspect", slot_idx))
                                 .width(64.0)
-                                .selected_text(aspect_text)
+                                .selected_text(slot.aspect_ratio.label())
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut slot.aspect_ratio,
-                                        None,
-                                        format!("Preset ({})", preset_aspect.label()),
-                                    );
                                     for mode in AspectRatioMode::ALL {
                                         ui.selectable_value(
                                             &mut slot.aspect_ratio,
-                                            Some(mode),
+                                            mode,
                                             mode.label(),
                                         );
                                     }
@@ -539,9 +705,11 @@ impl OpenNvdApp {
                 }
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Tip: right-click a camera for per-slot options, double-click to maximize.")
-                        .small()
-                        .weak(),
+                    RichText::new(
+                        "Right-click a preset or camera for options · Double-click to maximize.",
+                    )
+                    .small()
+                    .weak(),
                 );
             });
     }
@@ -588,19 +756,19 @@ impl OpenNvdApp {
         painter: &egui::Painter,
         slot_idx: usize,
         slot: &SlotAssignment,
-        preset_aspect: AspectRatioMode,
         slot_rect: Rect,
         is_maximized: bool,
         defer_resize: bool,
     ) {
+        let snapshot = self.player.slot_snapshot(slot_idx);
+        let video_rect = fit_aspect_ratio(slot_rect, slot.aspect_ratio, snapshot.source_aspect);
+        let is_failed = matches!(snapshot.status, PlaybackStatus::Failed(_));
+
         let interaction = ui.interact(
             slot_rect,
             ui.scope_id().with(("camera_slot", slot_idx)),
             egui::Sense::click(),
         );
-        if interaction.double_clicked() {
-            self.maximized_slot = if is_maximized { None } else { Some(slot_idx) };
-        }
 
         let mut context_action: Option<SlotContextAction> = None;
         let max_channels = self.config.nvr.max_channels.max(1);
@@ -613,21 +781,12 @@ impl OpenNvdApp {
             ui.separator();
 
             ui.menu_button("Aspect Ratio", |ui| {
-                let default_label = format!("Preset Default ({})", preset_aspect.label());
-                if ui
-                    .selectable_label(slot.aspect_ratio.is_none(), default_label)
-                    .clicked()
-                {
-                    context_action = Some(SlotContextAction::SetAspect(None));
-                    ui.close();
-                }
-                ui.separator();
                 for mode in AspectRatioMode::ALL {
                     if ui
-                        .selectable_label(slot.aspect_ratio == Some(mode), mode.label())
+                        .selectable_label(slot.aspect_ratio == mode, mode.label())
                         .clicked()
                     {
-                        context_action = Some(SlotContextAction::SetAspect(Some(mode)));
+                        context_action = Some(SlotContextAction::SetAspect(mode));
                         ui.close();
                     }
                 }
@@ -647,10 +806,7 @@ impl OpenNvdApp {
 
             ui.menu_button("Channel", |ui| {
                 for (ch, label) in &channel_titles {
-                    if ui
-                        .selectable_label(slot.channel == *ch, label)
-                        .clicked()
-                    {
+                    if ui.selectable_label(slot.channel == *ch, label).clicked() {
                         context_action = Some(SlotContextAction::SetChannel(*ch));
                         ui.close();
                     }
@@ -673,13 +829,6 @@ impl OpenNvdApp {
             }
         });
 
-        if let Some(action) = context_action {
-            self.apply_slot_context_action(slot_idx, action);
-        }
-
-        let effective_aspect = slot.effective_aspect_ratio(preset_aspect);
-        let snapshot = self.player.slot_snapshot(slot_idx);
-
         // Outer slot container (matte for letterboxing / pillarboxing)
         painter.rect_filled(slot_rect, 4.0, Color32::from_rgb(12, 14, 18));
         painter.rect_stroke(
@@ -689,8 +838,7 @@ impl OpenNvdApp {
             StrokeKind::Inside,
         );
 
-        // Inner video target respecting the slot's effective AspectRatioMode
-        let video_rect = fit_aspect_ratio(slot_rect, effective_aspect, snapshot.source_aspect);
+        // Inner video target respecting this slot's AspectRatioMode
         painter.rect_filled(video_rect, 2.0, Color32::from_rgb(20, 24, 31));
 
         // OpenGL libmpv render callback inside video_rect
@@ -702,8 +850,10 @@ impl OpenNvdApp {
         // Subtle border around active video area
         let border_color = match snapshot.status {
             PlaybackStatus::Playing => Color32::from_rgb(64, 118, 92),
-            PlaybackStatus::Connecting => Color32::from_rgb(164, 134, 62),
-            PlaybackStatus::Error(_) => Color32::from_rgb(168, 66, 66),
+            PlaybackStatus::Connecting | PlaybackStatus::Retrying { .. } => {
+                Color32::from_rgb(164, 134, 62)
+            }
+            PlaybackStatus::Failed(_) => Color32::from_rgb(168, 66, 66),
             PlaybackStatus::Idle => Color32::from_rgb(62, 74, 96),
         };
         painter.rect_stroke(
@@ -723,8 +873,17 @@ impl OpenNvdApp {
                     PlaybackStatus::Connecting => {
                         format!("Loading CH{} ({})…", slot.channel, slot.stream.label())
                     }
+                    PlaybackStatus::Retrying {
+                        attempt,
+                        max_attempts,
+                    } => {
+                        format!(
+                            "Reconnecting CH{} (attempt {attempt}/{max_attempts})…",
+                            slot.channel
+                        )
+                    }
                     PlaybackStatus::Playing => "Waiting for keyframe…".to_owned(),
-                    PlaybackStatus::Error(err) => err.clone(),
+                    PlaybackStatus::Failed(err) => err.clone(),
                 }
             };
 
@@ -734,14 +893,14 @@ impl OpenNvdApp {
                     .unwrap_or_else(|_| "Invalid RTSP URL".to_owned());
 
             painter.text(
-                video_rect.center() - egui::vec2(0.0, 10.0),
+                video_rect.center() - egui::vec2(0.0, 14.0),
                 Align2::CENTER_CENTER,
                 primary_msg,
                 FontId::proportional(14.0),
                 Color32::from_rgb(224, 232, 242),
             );
             painter.text(
-                video_rect.center() + egui::vec2(0.0, 12.0),
+                video_rect.center() + egui::vec2(0.0, 8.0),
                 Align2::CENTER_CENTER,
                 rtsp_display,
                 FontId::monospace(11.0),
@@ -749,23 +908,45 @@ impl OpenNvdApp {
             );
         }
 
+        // Draw the manual Retry button above the slot background when auto-retries are exhausted.
+        let mut manual_retry_interacted = false;
+        if is_failed && !self.config.nvr.password.is_empty() {
+            let btn_rect = Rect::from_center_size(
+                video_rect.center() + egui::vec2(0.0, 38.0),
+                egui::vec2(104.0, 28.0),
+            );
+            let retry_resp = ui
+                .put(btn_rect, egui::Button::new("Retry"))
+                .on_hover_text("Restart connection attempts for this channel");
+            if retry_resp.clicked() {
+                manual_retry_interacted = true;
+                self.player.reconnect_slot(slot_idx);
+            } else if retry_resp.hovered() {
+                manual_retry_interacted = true;
+            }
+        }
+
+        if interaction.double_clicked() && !manual_retry_interacted {
+            self.maximized_slot = if is_maximized { None } else { Some(slot_idx) };
+        }
+        if let Some(action) = context_action {
+            self.apply_slot_context_action(slot_idx, action);
+        }
+
         // Compact translucent badge in top-left corner (drawn above the OpenGL video)
         let status_dot_color = match snapshot.status {
             PlaybackStatus::Playing => Color32::from_rgb(72, 214, 128),
-            PlaybackStatus::Connecting => Color32::from_rgb(236, 192, 68),
-            PlaybackStatus::Error(_) => Color32::from_rgb(232, 84, 84),
+            PlaybackStatus::Connecting | PlaybackStatus::Retrying { .. } => {
+                Color32::from_rgb(236, 192, 68)
+            }
+            PlaybackStatus::Failed(_) => Color32::from_rgb(232, 84, 84),
             PlaybackStatus::Idle => Color32::from_rgb(130, 140, 156),
-        };
-        let aspect_suffix = if slot.aspect_ratio.is_some() {
-            format!("{}*", effective_aspect.label())
-        } else {
-            effective_aspect.label().to_owned()
         };
         let badge_text = format!(
             "{}  [{} · {}]",
             self.channel_label(slot.channel),
             slot.stream.label(),
-            aspect_suffix
+            slot.aspect_ratio.label()
         );
         let badge_pos = video_rect.left_top() + egui::vec2(8.0, 8.0);
         let galley = painter.layout_no_wrap(
@@ -858,7 +1039,6 @@ impl OpenNvdApp {
             }
         }
 
-        // Draw a subtle centered handle pill inside the gap; highlight on hover/drag.
         let handle_color = if response.dragged() {
             Color32::from_rgb(112, 168, 245)
         } else if response.hovered() {
@@ -899,16 +1079,7 @@ impl OpenNvdApp {
         if let Some(max_idx) = self.maximized_slot
             && let Some(slot) = preset.slots.get(max_idx)
         {
-            self.draw_camera_slot(
-                ui,
-                &painter,
-                max_idx,
-                slot,
-                preset.aspect_ratio,
-                available,
-                true,
-                false,
-            );
+            self.draw_camera_slot(ui, &painter, max_idx, slot, available, true, false);
             return;
         }
 
@@ -930,7 +1101,6 @@ impl OpenNvdApp {
                     &painter,
                     idx,
                     slot,
-                    preset.aspect_ratio,
                     slot_rect,
                     false,
                     dragging_divider,
@@ -950,6 +1120,277 @@ impl OpenNvdApp {
                 );
             });
         });
+    }
+
+    fn draw_new_preset_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.new_preset_dialog.take() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut create_clicked = false;
+        let mut cancel_clicked = false;
+
+        let preset_names: Vec<String> = self
+            .config
+            .presets
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        if dialog.clone_source_idx >= preset_names.len() {
+            dialog.clone_source_idx = 0;
+        }
+
+        egui::Window::new("New Preset")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("new_preset_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Preset Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.name)
+                                .hint_text("e.g. Front & Garage")
+                                .desired_width(200.0),
+                        );
+                        ui.end_row();
+
+                        ui.label("Create From:");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut dialog.mode,
+                                NewPresetMode::FromLayout,
+                                "Layout Template",
+                            );
+                            ui.selectable_value(
+                                &mut dialog.mode,
+                                NewPresetMode::CloneExisting,
+                                "Clone Preset",
+                            );
+                        });
+                        ui.end_row();
+
+                        match dialog.mode {
+                            NewPresetMode::FromLayout => {
+                                ui.label("Layout:");
+                                egui::ComboBox::from_id_salt("new_preset_layout")
+                                    .selected_text(dialog.layout.label())
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for kind in LayoutKind::ALL {
+                                            ui.selectable_value(
+                                                &mut dialog.layout,
+                                                kind,
+                                                kind.label(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Initial Aspect:");
+                                egui::ComboBox::from_id_salt("new_preset_aspect")
+                                    .selected_text(dialog.default_aspect.label())
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for mode in AspectRatioMode::ALL {
+                                            ui.selectable_value(
+                                                &mut dialog.default_aspect,
+                                                mode,
+                                                mode.label(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                            NewPresetMode::CloneExisting => {
+                                ui.label("Source Preset:");
+                                let selected_label = preset_names
+                                    .get(dialog.clone_source_idx)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                egui::ComboBox::from_id_salt("new_preset_clone_src")
+                                    .selected_text(selected_label)
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for (idx, name) in preset_names.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut dialog.clone_source_idx,
+                                                idx,
+                                                name,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        create_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if create_clicked {
+            let new_preset = match dialog.mode {
+                NewPresetMode::FromLayout => {
+                    let name = if dialog.name.trim().is_empty() {
+                        format!("Preset {}", self.config.presets.len() + 1)
+                    } else {
+                        dialog.name.trim().to_owned()
+                    };
+                    Preset::from_layout(
+                        name,
+                        dialog.layout,
+                        dialog.default_aspect,
+                        self.config.nvr.max_channels,
+                    )
+                }
+                NewPresetMode::CloneExisting => {
+                    let source = self
+                        .config
+                        .presets
+                        .get(dialog.clone_source_idx)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            Preset::from_layout(
+                                "New Preset".to_owned(),
+                                LayoutKind::ThreeFeatured,
+                                AspectRatioMode::SixteenByNine,
+                                self.config.nvr.max_channels,
+                            )
+                        });
+                    let name = if dialog.name.trim().is_empty() {
+                        format!("{} (Copy)", source.name)
+                    } else {
+                        dialog.name.trim().to_owned()
+                    };
+                    Preset { name, ..source }
+                }
+            };
+
+            let created_name = new_preset.name.clone();
+            self.config.presets.push(new_preset.clone());
+            self.saved_config.presets.push(new_preset);
+            let new_idx = self.config.presets.len() - 1;
+            self.config.active_preset_index = new_idx;
+            self.saved_config.active_preset_index = new_idx;
+            self.maximized_slot = None;
+            self.persist_saved_config(Some(format!("Created preset \"{created_name}\"")));
+        } else if open && !cancel_clicked {
+            self.new_preset_dialog = Some(dialog);
+        }
+    }
+
+    fn draw_edit_preset_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.edit_preset_dialog.take() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut save_clicked = false;
+        let mut cancel_clicked = false;
+
+        egui::Window::new("Edit Preset")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("edit_preset_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Preset Name:");
+                        ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(200.0));
+                        ui.end_row();
+
+                        ui.label("Layout:");
+                        egui::ComboBox::from_id_salt("edit_preset_layout")
+                            .selected_text(dialog.layout.label())
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for kind in LayoutKind::ALL {
+                                    ui.selectable_value(&mut dialog.layout, kind, kind.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Set All Aspects:");
+                        let aspect_label = match dialog.apply_aspect_all {
+                            None => "Keep individual".to_owned(),
+                            Some(mode) => mode.label().to_owned(),
+                        };
+                        egui::ComboBox::from_id_salt("edit_preset_aspect_all")
+                            .selected_text(aspect_label)
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut dialog.apply_aspect_all,
+                                    None,
+                                    "Keep individual",
+                                );
+                                for mode in AspectRatioMode::ALL {
+                                    ui.selectable_value(
+                                        &mut dialog.apply_aspect_all,
+                                        Some(mode),
+                                        mode.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if save_clicked {
+            let idx = dialog.preset_index;
+            let max_channels = self.config.nvr.max_channels;
+            if let Some(preset) = self.config.presets.get_mut(idx) {
+                let trimmed = dialog.name.trim();
+                if !trimmed.is_empty() {
+                    preset.name = trimmed.to_owned();
+                }
+                if preset.layout != dialog.layout {
+                    preset.layout = dialog.layout;
+                    preset.split_x = None;
+                    preset.split_y = None;
+                    preset.ensure_slot_count(max_channels, AspectRatioMode::SixteenByNine);
+                    if self.config.active_preset_index == idx {
+                        self.maximized_slot = None;
+                    }
+                }
+                if let Some(mode) = dialog.apply_aspect_all {
+                    preset.apply_aspect_to_all(mode);
+                }
+
+                let updated = preset.clone();
+                if let Some(saved) = self.saved_config.presets.get_mut(idx) {
+                    *saved = updated.clone();
+                }
+                self.persist_saved_config(Some(format!("Saved preset \"{}\"", updated.name)));
+            }
+        } else if open && !cancel_clicked {
+            self.edit_preset_dialog = Some(dialog);
+        }
     }
 
     fn draw_settings_window(&mut self, ctx: &egui::Context) {
@@ -1019,7 +1460,7 @@ impl OpenNvdApp {
             self.start_nvr_probe(ctx.clone());
         }
         if trigger_save {
-            self.save_config();
+            self.save_nvr_settings();
             if !self.config.nvr.password.is_empty() {
                 self.start_nvr_probe(ctx.clone());
             }
@@ -1038,7 +1479,7 @@ impl eframe::App for OpenNvdApp {
         self.sync_live_streams();
         self.player.poll();
 
-        // Keep polling at a gentle cadence while connecting or retrying streams.
+        // Keep polling at a gentle cadence while live streams are active or retrying.
         if self.view_mode == ViewMode::Live && !self.config.nvr.password.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -1051,6 +1492,8 @@ impl eframe::App for OpenNvdApp {
             ViewMode::Playback => self.draw_playback_placeholder(ui),
         });
 
+        self.draw_new_preset_dialog(ui.ctx());
+        self.draw_edit_preset_dialog(ui.ctx());
         self.draw_settings_window(ui.ctx());
     }
 
