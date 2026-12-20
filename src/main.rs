@@ -12,6 +12,8 @@ use crate::app::OpenNvdApp;
 use crate::config::AppConfig;
 
 fn main() -> eframe::Result {
+    player::ensure_c_numeric_locale();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("opennvd=info")),
