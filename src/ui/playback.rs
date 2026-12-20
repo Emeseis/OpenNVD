@@ -347,7 +347,7 @@ impl RecordingsState {
 
         egui::ComboBox::from_id_salt("playback_channel_selector")
             .selected_text(current_label)
-            .width(ui.available_width())
+            .width(210.0)
             .show_ui(ui, |ui| {
                 for ch in 1..=nvr.max_channels.max(1) {
                     let label = channels
@@ -373,16 +373,14 @@ impl RecordingsState {
                 if ui.small_button("◀").clicked() {
                     self.calendar_month = self.calendar_month.prev_month();
                 }
-                ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            self.calendar_month.month_name(),
-                            self.calendar_month.year
-                        ))
-                        .strong(),
-                    );
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        self.calendar_month.month_name(),
+                        self.calendar_month.year
+                    ))
+                    .strong(),
+                );
                 if ui.small_button("▶").clicked() {
                     self.calendar_month = self.calendar_month.next_month();
                 }
@@ -402,9 +400,7 @@ impl RecordingsState {
                 .min_col_width(24.0)
                 .show(ui, |ui| {
                     for hdr in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(RichText::new(hdr).small().weak());
-                        });
+                        ui.label(RichText::new(hdr).small().weak());
                     }
                     ui.end_row();
 

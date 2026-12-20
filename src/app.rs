@@ -519,6 +519,7 @@ impl OpenNvdApp {
             .resizable(true)
             .default_size(272.0)
             .min_size(230.0)
+            .max_size(420.0)
             .show(ui, |ui| {
                 if self.view_mode == ViewMode::Playback {
                     self.recordings.draw_sidebar(
