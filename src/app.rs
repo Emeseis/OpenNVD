@@ -10,11 +10,13 @@ use tracing::{error, info};
 
 use crate::config::AppConfig;
 use crate::config::preset::{AspectRatioMode, LayoutKind, Preset, SlotAssignment, StreamProfile};
+use crate::nvr::datetime::SimpleDateTime;
 use crate::nvr::{ChannelInfo, SystemInfo, build_live_rtsp_url, client::NvrClient};
-use crate::player::{self, PlaybackStatus, PlayerManager, StreamRequest};
+use crate::player::{self, PlaybackPlayer, PlaybackStatus, PlayerManager, StreamRequest};
 use crate::ui::layout::{
     DividerAxis, LayoutDivider, SplitRatios, clamp_split_ratio, compute_layout, fit_aspect_ratio,
 };
+use crate::ui::playback::RecordingsState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -26,6 +28,7 @@ enum NvrProbeOutcome {
     Connected {
         info: SystemInfo,
         channels: Option<Vec<ChannelInfo>>,
+        nvr_time: Option<SimpleDateTime>,
     },
     Failed(String),
 }
@@ -84,6 +87,8 @@ pub struct OpenNvdApp {
     deleted_preset_undo: Option<DeletedPresetUndo>,
     maximized_slot: Option<usize>,
     player: PlayerManager,
+    playback_player: PlaybackPlayer,
+    recordings: RecordingsState,
     probe_rx: Option<Receiver<NvrProbeOutcome>>,
 }
 
@@ -106,6 +111,7 @@ impl OpenNvdApp {
         };
 
         let player = PlayerManager::new(cc.egui_ctx.clone(), cc.get_proc_address.clone());
+        let playback_player = PlaybackPlayer::new(cc.egui_ctx.clone(), cc.get_proc_address.clone());
         let saved_config = config.clone();
 
         let mut app = Self {
@@ -122,6 +128,8 @@ impl OpenNvdApp {
             deleted_preset_undo: None,
             maximized_slot: None,
             player,
+            playback_player,
+            recordings: RecordingsState::new(),
             probe_rx: None,
         };
 
@@ -327,7 +335,12 @@ impl OpenNvdApp {
                 Ok(client) => match client.get_system_info() {
                     Ok(info) => {
                         let channels = client.get_channel_titles().ok();
-                        NvrProbeOutcome::Connected { info, channels }
+                        let nvr_time = client.get_current_time().ok();
+                        NvrProbeOutcome::Connected {
+                            info,
+                            channels,
+                            nvr_time,
+                        }
                     }
                     Err(err) => NvrProbeOutcome::Failed(format!("NVR error: {err}")),
                 },
@@ -344,11 +357,18 @@ impl OpenNvdApp {
         };
 
         match rx.try_recv() {
-            Ok(NvrProbeOutcome::Connected { info, channels }) => {
+            Ok(NvrProbeOutcome::Connected {
+                info,
+                channels,
+                nvr_time,
+            }) => {
                 let model = info.display_model();
                 self.system_info = Some(info);
                 if let Some(titles) = channels {
                     self.channels = titles;
+                }
+                if let Some(dt) = nvr_time {
+                    self.recordings.set_nvr_today(dt.date);
                 }
                 self.status_message = format!("Connected to {model} ({})", self.config.nvr.host);
                 self.probe_rx = None;
@@ -429,10 +449,24 @@ impl OpenNvdApp {
                 ui.heading("OpenNVD");
                 ui.separator();
 
+                let prev_mode = self.view_mode;
                 ui.selectable_value(&mut self.view_mode, ViewMode::Live, "Live View");
                 ui.selectable_value(&mut self.view_mode, ViewMode::Playback, "Recordings");
 
-                if self.maximized_slot.is_some() {
+                if self.view_mode != prev_mode {
+                    match self.view_mode {
+                        ViewMode::Live => {
+                            self.playback_player.stop();
+                        }
+                        ViewMode::Playback => {
+                            self.player.sync_slots(&[]);
+                            self.recordings
+                                .ensure_loaded(&self.config.nvr, ui.ctx().clone());
+                        }
+                    }
+                }
+
+                if self.view_mode == ViewMode::Live && self.maximized_slot.is_some() {
                     ui.separator();
                     if ui.button("Exit Full Slot").clicked() {
                         self.maximized_slot = None;
@@ -452,7 +486,7 @@ impl OpenNvdApp {
 
                     // Contextual Save / Undo shown in top bar when the active preset has unsaved edits,
                     // so users still see it even when the sidebar is collapsed.
-                    if active_dirty {
+                    if self.view_mode == ViewMode::Live && active_dirty {
                         ui.separator();
                         if ui
                             .button("Undo")
@@ -483,9 +517,19 @@ impl OpenNvdApp {
 
         egui::Panel::left("sidebar")
             .resizable(true)
-            .default_size(264.0)
-            .min_size(220.0)
+            .default_size(272.0)
+            .min_size(230.0)
             .show(ui, |ui| {
+                if self.view_mode == ViewMode::Playback {
+                    self.recordings.draw_sidebar(
+                        ui,
+                        &self.config.nvr,
+                        &self.channels,
+                        &mut self.playback_player,
+                    );
+                    return;
+                }
+
                 // Presets header with "+ New" button
                 ui.horizontal(|ui| {
                     ui.heading("Presets");
@@ -1109,19 +1153,6 @@ impl OpenNvdApp {
         }
     }
 
-    fn draw_playback_placeholder(&self, ui: &mut egui::Ui) {
-        ui.centered_and_justified(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.heading("HDD Recordings & Playback (Phase 2)");
-                ui.add_space(8.0);
-                ui.label(
-                    "Will query recordings via Intelbras/Dahua HTTP CGI (mediaFileFind.cgi) \
-                     and play back over RTSP with calendar and timeline controls.",
-                );
-            });
-        });
-    }
-
     fn draw_new_preset_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.new_preset_dialog.take() else {
             return;
@@ -1476,11 +1507,18 @@ impl eframe::App for OpenNvdApp {
         }
 
         self.poll_nvr_probe();
-        self.sync_live_streams();
-        self.player.poll();
+        if self.view_mode == ViewMode::Live {
+            self.sync_live_streams();
+            self.player.poll();
+        } else {
+            self.recordings
+                .ensure_loaded(&self.config.nvr, ui.ctx().clone());
+            self.recordings
+                .poll(&self.config.nvr, &mut self.playback_player);
+        }
 
-        // Keep polling at a gentle cadence while live streams are active or retrying.
-        if self.view_mode == ViewMode::Live && !self.config.nvr.password.is_empty() {
+        // Keep polling at a gentle cadence while live streams or playback are active.
+        if !self.config.nvr.password.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
 
@@ -1489,7 +1527,12 @@ impl eframe::App for OpenNvdApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.view_mode {
             ViewMode::Live => self.draw_live_grid(ui),
-            ViewMode::Playback => self.draw_playback_placeholder(ui),
+            ViewMode::Playback => self.recordings.draw_central(
+                ui,
+                &self.config.nvr,
+                &self.channels,
+                &mut self.playback_player,
+            ),
         });
 
         self.draw_new_preset_dialog(ui.ctx());
@@ -1499,5 +1542,6 @@ impl eframe::App for OpenNvdApp {
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.player.shutdown(gl);
+        self.playback_player.shutdown(gl);
     }
 }
