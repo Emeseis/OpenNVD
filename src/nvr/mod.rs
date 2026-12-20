@@ -1,9 +1,11 @@
 pub mod client;
+pub mod datetime;
 
 use url::Url;
 
 use crate::config::NvrConfig;
 use crate::config::preset::StreamProfile;
+use crate::nvr::datetime::{SimpleDate, SimpleDateTime};
 
 /// Basic device information returned by `/cgi-bin/magicBox.cgi?action=getSystemInfo`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,15 +46,81 @@ pub struct ChannelInfo {
     pub name: String,
 }
 
+/// High-level recording trigger classification for timeline color-coding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingKind {
+    Motion,
+    Continuous,
+    Other,
+}
+
+impl RecordingKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            RecordingKind::Motion => "Motion",
+            RecordingKind::Continuous => "Continuous",
+            RecordingKind::Other => "Other",
+        }
+    }
+}
+
 /// A recorded video segment stored on the NVR hard drive.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingSegment {
+    /// 1-based NVR channel index.
     pub channel: u8,
-    pub start_time: String,
-    pub end_time: String,
+    pub start: SimpleDateTime,
+    pub end: SimpleDateTime,
     pub file_path: String,
     pub length_bytes: Option<u64>,
+    pub kind: RecordingKind,
+    pub event_label: Option<String>,
+    pub video_stream: Option<String>,
+}
+
+impl RecordingSegment {
+    /// Returns the segment's clamped `[start_sec, end_sec]` within `day` (`0..=86400`).
+    pub fn day_span_secs(&self, day: SimpleDate) -> (u32, u32) {
+        let start_sec = if self.start.date < day {
+            0
+        } else {
+            self.start.seconds_of_day()
+        };
+        let end_sec = if self.end.date > day {
+            86_400
+        } else {
+            self.end.seconds_of_day().max(start_sec.saturating_add(1))
+        };
+        (start_sec, end_sec.min(86_400))
+    }
+
+    /// Approximate duration in seconds.
+    pub fn duration_secs(&self) -> u32 {
+        if self.end.date == self.start.date {
+            self.end
+                .seconds_of_day()
+                .saturating_sub(self.start.seconds_of_day())
+                .max(1)
+        } else {
+            let first_day = 86_400u32.saturating_sub(self.start.seconds_of_day());
+            first_day.saturating_add(self.end.seconds_of_day()).max(1)
+        }
+    }
+
+    /// Formats `length_bytes` into a compact human-readable string (e.g. `8.3 MB`).
+    pub fn formatted_size(&self) -> String {
+        match self.length_bytes {
+            Some(bytes) if bytes >= 1_073_741_824 => {
+                format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+            }
+            Some(bytes) if bytes >= 1_048_576 => {
+                format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+            }
+            Some(bytes) if bytes >= 1024 => format!("{:.0} KB", bytes as f64 / 1024.0),
+            Some(bytes) => format!("{bytes} B"),
+            None => String::new(),
+        }
+    }
 }
 
 /// Builds an Intelbras/Dahua live RTSP URL for a given 1-based channel and stream profile.
@@ -86,7 +154,6 @@ pub fn build_live_rtsp_url(
 /// Builds an Intelbras/Dahua RTSP playback URL for recorded video.
 ///
 /// `start_time` and `end_time` use the NVR format `YYYY_MM_DD_HH_MM_SS`.
-#[allow(dead_code)]
 pub fn build_playback_rtsp_url(
     nvr: &NvrConfig,
     channel: u8,
