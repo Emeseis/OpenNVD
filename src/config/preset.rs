@@ -117,6 +117,27 @@ pub struct SlotAssignment {
     pub channel: u8,
     /// Stream profile to open for this slot.
     pub stream: StreamProfile,
+    /// Optional per-slot aspect ratio override. `None` inherits the preset's aspect ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<AspectRatioMode>,
+}
+
+impl SlotAssignment {
+    pub const fn new(channel: u8, stream: StreamProfile) -> Self {
+        Self {
+            channel,
+            stream,
+            aspect_ratio: None,
+        }
+    }
+
+    /// Returns this slot's effective aspect ratio, falling back to `preset_default`.
+    pub const fn effective_aspect_ratio(&self, preset_default: AspectRatioMode) -> AspectRatioMode {
+        match self.aspect_ratio {
+            Some(override_mode) => override_mode,
+            None => preset_default,
+        }
+    }
 }
 
 /// User-defined clickable viewing preset.
@@ -137,18 +158,9 @@ impl Preset {
                 layout: LayoutKind::ThreeFeatured,
                 aspect_ratio: AspectRatioMode::SixteenByNine,
                 slots: vec![
-                    SlotAssignment {
-                        channel: 1,
-                        stream: StreamProfile::Main,
-                    },
-                    SlotAssignment {
-                        channel: 2,
-                        stream: StreamProfile::Extra,
-                    },
-                    SlotAssignment {
-                        channel: 3,
-                        stream: StreamProfile::Extra,
-                    },
+                    SlotAssignment::new(1, StreamProfile::Main),
+                    SlotAssignment::new(2, StreamProfile::Extra),
+                    SlotAssignment::new(3, StreamProfile::Extra),
                 ],
             },
             Self {
@@ -156,48 +168,56 @@ impl Preset {
                 layout: LayoutKind::Quad,
                 aspect_ratio: AspectRatioMode::SixteenByNine,
                 slots: vec![
-                    SlotAssignment {
-                        channel: 1,
-                        stream: StreamProfile::Extra,
-                    },
-                    SlotAssignment {
-                        channel: 2,
-                        stream: StreamProfile::Extra,
-                    },
-                    SlotAssignment {
-                        channel: 3,
-                        stream: StreamProfile::Extra,
-                    },
-                    SlotAssignment {
-                        channel: 4,
-                        stream: StreamProfile::Extra,
-                    },
+                    SlotAssignment::new(1, StreamProfile::Extra),
+                    SlotAssignment::new(2, StreamProfile::Extra),
+                    SlotAssignment::new(3, StreamProfile::Extra),
+                    SlotAssignment::new(4, StreamProfile::Extra),
                 ],
             },
             Self {
                 name: "Camera 1 (Full 16:9)".to_owned(),
                 layout: LayoutKind::Single,
                 aspect_ratio: AspectRatioMode::SixteenByNine,
-                slots: vec![SlotAssignment {
-                    channel: 1,
-                    stream: StreamProfile::Main,
-                }],
+                slots: vec![SlotAssignment::new(1, StreamProfile::Main)],
             },
             Self {
                 name: "Cameras 1 & 2".to_owned(),
                 layout: LayoutKind::TwoSideBySide,
                 aspect_ratio: AspectRatioMode::SixteenByNine,
                 slots: vec![
-                    SlotAssignment {
-                        channel: 1,
-                        stream: StreamProfile::Main,
-                    },
-                    SlotAssignment {
-                        channel: 2,
-                        stream: StreamProfile::Main,
-                    },
+                    SlotAssignment::new(1, StreamProfile::Main),
+                    SlotAssignment::new(2, StreamProfile::Main),
                 ],
             },
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_aspect_ratio_inherits_or_overrides_preset() {
+        let mut slot = SlotAssignment::new(1, StreamProfile::Main);
+        assert_eq!(
+            slot.effective_aspect_ratio(AspectRatioMode::SixteenByNine),
+            AspectRatioMode::SixteenByNine
+        );
+
+        slot.aspect_ratio = Some(AspectRatioMode::Fill);
+        assert_eq!(
+            slot.effective_aspect_ratio(AspectRatioMode::SixteenByNine),
+            AspectRatioMode::Fill
+        );
+    }
+
+    #[test]
+    fn legacy_slot_toml_without_aspect_ratio_deserializes() {
+        let raw = "channel = 2\nstream = \"extra\"\n";
+        let slot: SlotAssignment = toml::from_str(raw).expect("parse legacy slot");
+        assert_eq!(slot.channel, 2);
+        assert_eq!(slot.stream, StreamProfile::Extra);
+        assert_eq!(slot.aspect_ratio, None);
     }
 }
