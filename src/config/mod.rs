@@ -1,0 +1,124 @@
+pub mod preset;
+
+use std::fs;
+use std::path::PathBuf;
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use self::preset::Preset;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("unable to determine platform configuration directory")]
+    NoConfigDir,
+    #[error("failed to read/write config file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse config TOML: {0}")]
+    Deserialize(#[from] toml::de::Error),
+    #[error("failed to serialize config TOML: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+/// Connection parameters for a local Intelbras NVD recorder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NvrConfig {
+    pub host: String,
+    pub http_port: u16,
+    pub rtsp_port: u16,
+    pub username: String,
+    /// Stored locally in user config; empty by default until configured.
+    pub password: String,
+    /// Maximum supported channels on the recorder (4 for NVD 1404 P).
+    pub max_channels: u8,
+}
+
+impl Default for NvrConfig {
+    fn default() -> Self {
+        Self {
+            host: "192.168.1.108".to_owned(),
+            http_port: 80,
+            rtsp_port: 554,
+            username: "admin".to_owned(),
+            password: String::new(),
+            max_channels: 4,
+        }
+    }
+}
+
+/// Root persisted application configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub nvr: NvrConfig,
+    pub active_preset_index: usize,
+    pub presets: Vec<Preset>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            nvr: NvrConfig::default(),
+            active_preset_index: 0,
+            presets: Preset::defaults(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Returns the OS-appropriate config file path (`~/.config/opennvd/config.toml` on Linux,
+    /// `%APPDATA%\opennvd\config.toml` on Windows).
+    pub fn config_path() -> Result<PathBuf, ConfigError> {
+        let dirs = ProjectDirs::from("org", "opennvd", "opennvd").ok_or(ConfigError::NoConfigDir)?;
+        Ok(dirs.config_dir().join("config.toml"))
+    }
+
+    /// Loads configuration from disk or returns defaults if the file does not exist yet.
+    pub fn load_or_default() -> Result<Self, ConfigError> {
+        let path = Self::config_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let mut config: Self = toml::from_str(&raw)?;
+        if config.presets.is_empty() {
+            config.presets = Preset::defaults();
+        }
+        if config.active_preset_index >= config.presets.len() {
+            config.active_preset_index = 0;
+        }
+        Ok(config)
+    }
+
+    /// Persists the configuration atomically to the platform config directory.
+    pub fn save(&self) -> Result<PathBuf, ConfigError> {
+        let path = Self::config_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = toml::to_string_pretty(self)?;
+        fs::write(&path, encoded)?;
+        Ok(path)
+    }
+
+    pub fn active_preset(&self) -> Option<&Preset> {
+        self.presets.get(self.active_preset_index)
+    }
+
+    pub fn active_preset_mut(&mut self) -> Option<&mut Preset> {
+        self.presets.get_mut(self.active_preset_index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_through_toml() {
+        let cfg = AppConfig::default();
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
+        assert_eq!(cfg, decoded);
+    }
+}

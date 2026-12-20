@@ -1,0 +1,36 @@
+[package]
+name = "opennvd"
+version = "0.1.0"
+edition = "2024"
+description = "Native open-source desktop client for Intelbras NVD series network video recorders"
+license = "MIT"
+readme = "README.md"
+keywords = ["nvr", "intelbras", "rtsp", "cctv", "mpv"]
+categories = ["multimedia::video", "gui"]
+
+[features]
+default = ["mpv"]
+mpv = ["dep:libmpv2"]
+
+[dependencies]
+digest_auth = "0.4"
+directories = "5"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+http = "1"
+libmpv2 = { version = "7.0", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
