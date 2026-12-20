@@ -114,6 +114,7 @@ pub struct RecordingsState {
     active_clip_start_sec: u32,
     aspect_ratio: AspectRatioMode,
     selected_speed: f64,
+    dragging_seek_pos: Option<f64>,
     auto_next: bool,
     timeline_zoom: TimelineZoom,
     timeline_window_start: f32,
@@ -138,6 +139,7 @@ impl RecordingsState {
             active_clip_start_sec: 0,
             aspect_ratio: AspectRatioMode::SixteenByNine,
             selected_speed: 1.0,
+            dragging_seek_pos: None,
             auto_next: true,
             timeline_zoom: TimelineZoom::Hours24,
             timeline_window_start: 0.0,
@@ -294,6 +296,7 @@ impl RecordingsState {
 
             self.active_segment_idx = Some(seg_idx);
             self.active_clip_start_sec = seg_start_sec;
+            self.dragging_seek_pos = None;
             self.center_timeline_on(
                 custom_start_sec.unwrap_or(seg_start_sec) as f32,
             );
@@ -731,12 +734,24 @@ impl RecordingsState {
             let cur_sec = self
                 .active_clip_start_sec
                 .saturating_add(telemetry.time_pos.max(0.0) as u32);
+            let buf_tag = if telemetry.duration > 0.5 && telemetry.cache_end_secs > 0.1 {
+                let pct = ((telemetry.cache_end_secs / telemetry.duration) * 100.0)
+                    .clamp(0.0, 100.0) as u32;
+                if pct < 99 {
+                    format!(" · buf {pct}%")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             format!(
-                "{} {}  [{:.1}x · {}]",
+                "{} {}  [{:.1}x · {}{}]",
                 self.selected_date,
                 format_clock_hms(cur_sec),
                 telemetry.speed,
-                self.aspect_ratio.label()
+                self.aspect_ratio.label(),
+                buf_tag
             )
         } else {
             format!("{}  [{}]", self.selected_date, self.aspect_ratio.label())
@@ -778,7 +793,10 @@ impl RecordingsState {
         // 2. Transport Controls & Clip Scrubber
         let has_clip = self.active_segment_idx.is_some();
         let duration = telemetry.duration.max(1.0);
-        let mut seek_pos = telemetry.time_pos.clamp(0.0, duration);
+        let mut seek_pos = self
+            .dragging_seek_pos
+            .unwrap_or(telemetry.time_pos)
+            .clamp(0.0, duration);
 
         ui.horizontal(|ui| {
             ui.label(
@@ -786,18 +804,7 @@ impl RecordingsState {
                     .monospace()
                     .small(),
             );
-            let cache_pct = if has_clip && telemetry.duration > 0.5 && telemetry.cache_end_secs > 0.1
-            {
-                ((telemetry.cache_end_secs / telemetry.duration) * 100.0).clamp(0.0, 100.0) as u32
-            } else {
-                0
-            };
-            let right_reserve = if cache_pct > 0 && cache_pct < 99 {
-                122.0
-            } else {
-                56.0
-            };
-            let slider_w = (ui.available_width() - right_reserve).max(80.0);
+            let slider_w = (ui.available_width() - 56.0).max(80.0);
             ui.spacing_mut().slider_width = slider_w;
             let slider = ui.add_enabled(
                 has_clip,
@@ -805,7 +812,13 @@ impl RecordingsState {
                     .show_value(false)
                     .clamping(egui::SliderClamping::Always),
             );
-            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+            if slider.dragged() {
+                self.dragging_seek_pos = Some(seek_pos);
+            } else if slider.drag_stopped() {
+                let target = self.dragging_seek_pos.take().unwrap_or(seek_pos);
+                player.seek_absolute(target);
+            } else if slider.changed() {
+                self.dragging_seek_pos = None;
                 player.seek_absolute(seek_pos);
             }
             ui.label(
@@ -813,14 +826,6 @@ impl RecordingsState {
                     .monospace()
                     .small(),
             );
-            if cache_pct > 0 && cache_pct < 99 {
-                ui.label(
-                    RichText::new(format!("({cache_pct}% buf)"))
-                        .monospace()
-                        .small()
-                        .weak(),
-                );
-            }
         });
 
         ui.horizontal(|ui| {

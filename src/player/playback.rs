@@ -137,6 +137,8 @@ struct PlaybackRuntime {
     speed: f64,
     time_pos: f64,
     duration: f64,
+    expected_duration: f64,
+    duration_finalized: bool,
     cache_end_secs: f64,
     source_aspect: Option<f32>,
     has_frame: bool,
@@ -200,6 +202,8 @@ impl PlaybackRuntime {
             speed: 1.0,
             time_pos: 0.0,
             duration: 0.0,
+            expected_duration: 0.0,
+            duration_finalized: false,
             cache_end_secs: 0.0,
             source_aspect: None,
             has_frame: false,
@@ -240,7 +244,9 @@ impl PlaybackRuntime {
         self.status = PlaybackStatus::Connecting;
         self.paused = false;
         self.time_pos = start_offset_secs.max(0.0);
-        self.duration = expected_duration.max(0.0);
+        self.expected_duration = expected_duration.max(1.0);
+        self.duration = self.expected_duration;
+        self.duration_finalized = false;
         self.cache_end_secs = 0.0;
         self.source_aspect = None;
         self.has_frame = false;
@@ -287,6 +293,8 @@ impl PlaybackRuntime {
         self.paused = false;
         self.time_pos = 0.0;
         self.duration = 0.0;
+        self.expected_duration = 0.0;
+        self.duration_finalized = false;
         self.cache_end_secs = 0.0;
         self.source_aspect = None;
         self.has_frame = false;
@@ -413,18 +421,33 @@ impl PlaybackRuntime {
                 && pos >= 0.0
             {
                 self.time_pos = pos;
-            }
-            if let Ok(dur) = self.mpv.get_property::<f64>("duration")
-                && dur.is_finite()
-                && dur > 0.0
-            {
-                self.duration = dur;
+                if pos > self.duration {
+                    self.duration = pos;
+                }
             }
             if let Ok(cache_end) = self.mpv.get_property::<f64>("demuxer-cache-time")
                 && cache_end.is_finite()
                 && cache_end >= 0.0
             {
                 self.cache_end_secs = cache_end;
+            }
+            // The `dhav` container has no upfront duration header, so FFmpeg's live duration
+            // estimate oscillates while HTTP buffering is still in progress. Keep the known
+            // `expected_duration` rock-steady until the demuxer cache becomes idle (download done).
+            if !self.duration_finalized {
+                let cache_idle = self
+                    .mpv
+                    .get_property::<bool>("demuxer-cache-idle")
+                    .unwrap_or(false);
+                if cache_idle
+                    && self.cache_end_secs > 0.5
+                    && let Ok(dur) = self.mpv.get_property::<f64>("duration")
+                    && dur.is_finite()
+                    && dur > 0.5
+                {
+                    self.duration = dur.max(self.time_pos);
+                    self.duration_finalized = true;
+                }
             }
             if let Ok(paused) = self.mpv.get_property::<bool>("pause") {
                 self.paused = paused;
