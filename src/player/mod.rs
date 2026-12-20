@@ -1,5 +1,7 @@
 #[cfg(feature = "mpv")]
 mod mpv_gl;
+#[cfg(feature = "mpv")]
+mod playback;
 
 use std::ffi::{CStr, c_void};
 use std::sync::Arc;
@@ -180,6 +182,152 @@ impl PlayerManager {
     }
 
     /// Releases all `libmpv` OpenGL render contexts and FBO/texture resources while the GL context is alive.
+    pub fn shutdown(&mut self, gl: Option<&glow::Context>) {
+        #[cfg(feature = "mpv")]
+        self.inner.shutdown(gl);
+        #[cfg(not(feature = "mpv"))]
+        let _ = gl;
+    }
+}
+
+/// Snapshot of runtime telemetry for the dedicated recording playback player.
+#[derive(Debug, Clone)]
+pub struct PlaybackTelemetry {
+    pub status: PlaybackStatus,
+    pub paused: bool,
+    pub muted: bool,
+    pub speed: f64,
+    pub time_pos: f64,
+    pub duration: f64,
+    pub source_aspect: Option<f32>,
+    pub has_frame: bool,
+}
+
+impl Default for PlaybackTelemetry {
+    fn default() -> Self {
+        Self {
+            status: PlaybackStatus::Idle,
+            paused: false,
+            muted: true,
+            speed: 1.0,
+            time_pos: 0.0,
+            duration: 0.0,
+            source_aspect: None,
+            has_frame: false,
+        }
+    }
+}
+
+/// Dedicated single-stream `libmpv` player tuned for HDD recording playback (seek, pause, speed).
+pub struct PlaybackPlayer {
+    #[cfg(feature = "mpv")]
+    inner: playback::MpvPlaybackPlayer,
+    #[cfg(not(feature = "mpv"))]
+    _placeholder: (),
+}
+
+impl PlaybackPlayer {
+    pub fn new(egui_ctx: egui::Context, get_proc_address: Option<GlProcAddressFn>) -> Self {
+        #[cfg(feature = "mpv")]
+        {
+            Self {
+                inner: playback::MpvPlaybackPlayer::new(egui_ctx, get_proc_address),
+            }
+        }
+        #[cfg(not(feature = "mpv"))]
+        {
+            let _ = (egui_ctx, get_proc_address);
+            Self { _placeholder: () }
+        }
+    }
+
+    pub fn load(&mut self, url: String, expected_duration: f64) {
+        #[cfg(feature = "mpv")]
+        self.inner.load(url, expected_duration);
+        #[cfg(not(feature = "mpv"))]
+        let _ = (url, expected_duration);
+    }
+
+    pub fn stop(&mut self) {
+        #[cfg(feature = "mpv")]
+        self.inner.stop();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_paused(&mut self, paused: bool) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_paused(paused);
+        #[cfg(not(feature = "mpv"))]
+        let _ = paused;
+    }
+
+    pub fn toggle_pause(&mut self) {
+        #[cfg(feature = "mpv")]
+        self.inner.toggle_pause();
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_speed(speed);
+        #[cfg(not(feature = "mpv"))]
+        let _ = speed;
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_muted(muted);
+        #[cfg(not(feature = "mpv"))]
+        let _ = muted;
+    }
+
+    pub fn seek_relative(&mut self, delta_secs: f64) {
+        #[cfg(feature = "mpv")]
+        self.inner.seek_relative(delta_secs);
+        #[cfg(not(feature = "mpv"))]
+        let _ = delta_secs;
+    }
+
+    pub fn seek_absolute(&mut self, pos_secs: f64) {
+        #[cfg(feature = "mpv")]
+        self.inner.seek_absolute(pos_secs);
+        #[cfg(not(feature = "mpv"))]
+        let _ = pos_secs;
+    }
+
+    pub fn poll(&mut self) {
+        #[cfg(feature = "mpv")]
+        self.inner.poll();
+    }
+
+    pub fn take_reached_eof(&mut self) -> bool {
+        #[cfg(feature = "mpv")]
+        {
+            self.inner.take_reached_eof()
+        }
+        #[cfg(not(feature = "mpv"))]
+        {
+            false
+        }
+    }
+
+    pub fn telemetry(&self) -> PlaybackTelemetry {
+        #[cfg(feature = "mpv")]
+        {
+            self.inner.telemetry()
+        }
+        #[cfg(not(feature = "mpv"))]
+        {
+            PlaybackTelemetry::default()
+        }
+    }
+
+    pub fn paint(&self, painter: &egui::Painter, video_rect: egui::Rect) {
+        #[cfg(feature = "mpv")]
+        self.inner.paint(painter, video_rect);
+        #[cfg(not(feature = "mpv"))]
+        let _ = (painter, video_rect);
+    }
+
     pub fn shutdown(&mut self, gl: Option<&glow::Context>) {
         #[cfg(feature = "mpv")]
         self.inner.shutdown(gl);
