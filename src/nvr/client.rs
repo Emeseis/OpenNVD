@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use digest_auth::AuthContext;
+use md5::{Digest, Md5};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::config::NvrConfig;
@@ -93,6 +95,97 @@ impl NvrClient {
         }
 
         Ok(authenticated.text()?)
+    }
+
+    /// Authenticates against the Intelbras/Dahua JSON-RPC endpoint (`/RPC2_Login`)
+    /// and returns a session token usable as `DhWebClientSessionID` / `WebClientSessionID`
+    /// cookie for fast HTTP `.dav` clip streaming via `/RPC_Loadfile`.
+    pub fn login_rpc2_session(&self) -> Result<String, NvrError> {
+        let login_url = format!(
+            "http://{}:{}/RPC2_Login",
+            self.config.host, self.config.http_port
+        );
+
+        let challenge_body = json!({
+            "method": "global.login",
+            "params": {
+                "userName": self.config.username,
+                "password": "",
+                "clientType": "Web3.0",
+                "loginType": "Direct",
+            },
+            "id": 1
+        });
+
+        let challenge_resp: Value = self
+            .http
+            .post(&login_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(challenge_body.to_string())
+            .send()?
+            .text()
+            .and_then(|t| {
+                Ok(serde_json::from_str::<Value>(&t).unwrap_or(Value::Null))
+            })?;
+
+        let session = challenge_resp
+            .get("session")
+            .and_then(Value::as_str)
+            .ok_or_else(|| NvrError::InvalidResponse("RPC2_Login missing session".to_owned()))?
+            .to_owned();
+        let params = challenge_resp
+            .get("params")
+            .ok_or_else(|| NvrError::InvalidResponse("RPC2_Login missing params".to_owned()))?;
+        let realm = params
+            .get("realm")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let random = params
+            .get("random")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let encryption = params
+            .get("encryption")
+            .and_then(Value::as_str)
+            .unwrap_or("Default");
+
+        let pw_hash = compute_rpc2_password_hash(
+            &self.config.username,
+            &self.config.password,
+            realm,
+            random,
+        );
+
+        let auth_body = json!({
+            "method": "global.login",
+            "params": {
+                "userName": self.config.username,
+                "password": pw_hash,
+                "clientType": "Web3.0",
+                "loginType": "Direct",
+                "authorityType": encryption,
+                "passwordType": encryption,
+            },
+            "id": 2,
+            "session": session,
+        });
+
+        let auth_resp: Value = self
+            .http
+            .post(&login_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(auth_body.to_string())
+            .send()?
+            .text()
+            .and_then(|t| {
+                Ok(serde_json::from_str::<Value>(&t).unwrap_or(Value::Null))
+            })?;
+
+        if auth_resp.get("result").and_then(Value::as_bool) != Some(true) {
+            return Err(NvrError::Unauthorized);
+        }
+
+        Ok(session)
     }
 
     /// Queries `/cgi-bin/magicBox.cgi?action=getSystemInfo`.
@@ -194,6 +287,16 @@ impl NvrClient {
         all_segments.sort_by_key(|seg| (seg.start, seg.end));
         Ok(all_segments)
     }
+}
+
+fn compute_rpc2_password_hash(user: &str, password: &str, realm: &str, random: &str) -> String {
+    let pass1 = md5_upper(&format!("{user}:{realm}:{password}"));
+    md5_upper(&format!("{user}:{random}:{pass1}"))
+}
+
+fn md5_upper(input: &str) -> String {
+    let digest = Md5::digest(input.as_bytes());
+    hex::encode_upper(digest)
 }
 
 /// Parses Dahua/Intelbras `key=value` text responses.
@@ -386,6 +489,13 @@ table.ChannelTitle[3].Name=\r\n";
         assert_eq!(channels[1].name, "Garage");
         assert_eq!(channels[2].name, "Backyard");
         assert_eq!(channels[3].name, "Camera 4");
+    }
+
+    #[test]
+    fn computes_rpc2_md5_challenge_hash() {
+        let hash = compute_rpc2_password_hash("admin", "secret", "Login to NVR", "123456");
+        assert_eq!(hash.len(), 32);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
     }
 
     #[test]

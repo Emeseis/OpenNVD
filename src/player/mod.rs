@@ -199,6 +199,7 @@ pub struct PlaybackTelemetry {
     pub speed: f64,
     pub time_pos: f64,
     pub duration: f64,
+    pub cache_end_secs: f64,
     pub source_aspect: Option<f32>,
     pub has_frame: bool,
 }
@@ -212,6 +213,7 @@ impl Default for PlaybackTelemetry {
             speed: 1.0,
             time_pos: 0.0,
             duration: 0.0,
+            cache_end_secs: 0.0,
             source_aspect: None,
             has_frame: false,
         }
@@ -241,11 +243,18 @@ impl PlaybackPlayer {
         }
     }
 
-    pub fn load(&mut self, url: String, expected_duration: f64) {
+    pub fn load(
+        &mut self,
+        url: String,
+        expected_duration: f64,
+        http_cookie: Option<String>,
+        start_offset_secs: f64,
+    ) {
         #[cfg(feature = "mpv")]
-        self.inner.load(url, expected_duration);
+        self.inner
+            .load(url, expected_duration, http_cookie, start_offset_secs);
         #[cfg(not(feature = "mpv"))]
-        let _ = (url, expected_duration);
+        let _ = (url, expected_duration, http_cookie, start_offset_secs);
     }
 
     pub fn stop(&mut self) {

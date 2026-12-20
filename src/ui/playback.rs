@@ -11,8 +11,9 @@ use crate::nvr::client::NvrClient;
 use crate::nvr::datetime::{
     SimpleDate, SimpleDateTime, days_in_month, format_clock_hms, format_duration_hms,
 };
-use crate::nvr::rtsp_proxy::RtspScaleProxy;
-use crate::nvr::{ChannelInfo, RecordingKind, RecordingSegment, build_playback_rtsp_url};
+use crate::nvr::{
+    ChannelInfo, RecordingKind, RecordingSegment, build_playback_rtsp_url, build_rpc_loadfile_url,
+};
 use crate::player::{PlaybackPlayer, PlaybackStatus};
 use crate::ui::layout::fit_aspect_ratio;
 
@@ -89,6 +90,7 @@ enum RecordingSearchOutcome {
         channel: u8,
         date: SimpleDate,
         segments: Vec<RecordingSegment>,
+        rpc2_session: Option<String>,
     },
     Failed {
         channel: u8,
@@ -115,7 +117,7 @@ pub struct RecordingsState {
     auto_next: bool,
     timeline_zoom: TimelineZoom,
     timeline_window_start: f32,
-    rtsp_proxy: Option<RtspScaleProxy>,
+    rpc2_session: Option<String>,
     search_rx: Option<Receiver<RecordingSearchOutcome>>,
 }
 
@@ -139,7 +141,7 @@ impl RecordingsState {
             auto_next: true,
             timeline_zoom: TimelineZoom::Hours24,
             timeline_window_start: 0.0,
-            rtsp_proxy: None,
+            rpc2_session: None,
             search_rx: None,
         }
     }
@@ -182,11 +184,15 @@ impl RecordingsState {
         thread::spawn(move || {
             let outcome = match NvrClient::new(cfg) {
                 Ok(client) => match client.find_recordings_for_day(channel, date) {
-                    Ok(segments) => RecordingSearchOutcome::Loaded {
-                        channel,
-                        date,
-                        segments,
-                    },
+                    Ok(segments) => {
+                        let rpc2_session = client.login_rpc2_session().ok();
+                        RecordingSearchOutcome::Loaded {
+                            channel,
+                            date,
+                            segments,
+                            rpc2_session,
+                        }
+                    }
                     Err(err) => RecordingSearchOutcome::Failed {
                         channel,
                         date,
@@ -211,9 +217,13 @@ impl RecordingsState {
                     channel,
                     date,
                     segments,
+                    rpc2_session,
                 }) => {
                     self.loading = false;
                     self.search_rx = None;
+                    if rpc2_session.is_some() {
+                        self.rpc2_session = rpc2_session;
+                    }
                     if channel == self.selected_channel && date == self.selected_date {
                         self.segments = segments;
                         self.last_loaded = Some((channel, date));
@@ -256,36 +266,6 @@ impl RecordingsState {
             .collect()
     }
 
-    fn build_playback_url_for_speed(
-        &mut self,
-        nvr: &NvrConfig,
-        channel: u8,
-        start_str: &str,
-        end_str: &str,
-    ) -> Result<String, String> {
-        if self.selected_speed > 1.05 {
-            if self.rtsp_proxy.is_none() {
-                match RtspScaleProxy::start(nvr.host.clone(), nvr.rtsp_port, self.selected_speed) {
-                    Ok(proxy) => self.rtsp_proxy = Some(proxy),
-                    Err(err) => return Err(format!("Failed to start local RTSP proxy: {err}")),
-                }
-            }
-            if let Some(proxy) = &self.rtsp_proxy {
-                proxy.configure(nvr.host.clone(), nvr.rtsp_port, self.selected_speed);
-                let mut proxied_nvr = nvr.clone();
-                proxied_nvr.host = "127.0.0.1".to_owned();
-                proxied_nvr.rtsp_port = proxy.local_port();
-                return build_playback_rtsp_url(&proxied_nvr, channel, start_str, end_str, true)
-                    .map(Into::into)
-                    .map_err(|err| format!("Invalid proxied playback URL: {err}"));
-            }
-        }
-
-        build_playback_rtsp_url(nvr, channel, start_str, end_str, true)
-            .map(Into::into)
-            .map_err(|err| format!("Invalid playback URL: {err}"))
-    }
-
     fn play_segment(
         &mut self,
         seg_idx: usize,
@@ -298,27 +278,51 @@ impl RecordingsState {
         };
 
         let (seg_start_sec, seg_end_sec) = seg.day_span_secs(self.selected_date);
+
+        // Prefer fast progressive HTTP streaming via `/RPC_Loadfile` (3x+ LAN speed with all frames,
+        // instant RAM-cached seeking, and smooth 2x/4x/8x playback), falling back to RTSP playback
+        // if the NVR did not provide an RPC2 session or file path.
+        if let Some(session) = &self.rpc2_session
+            && !seg.file_path.is_empty()
+        {
+            let url = build_rpc_loadfile_url(nvr, &seg.file_path);
+            let cookie = format!("DhWebClientSessionID={session}; WebClientSessionID={session}");
+            let start_offset = custom_start_sec
+                .map(|sec| sec.saturating_sub(seg_start_sec))
+                .unwrap_or(0) as f64;
+            let expected_dur = seg.duration_secs() as f64;
+
+            self.active_segment_idx = Some(seg_idx);
+            self.active_clip_start_sec = seg_start_sec;
+            self.center_timeline_on(
+                custom_start_sec.unwrap_or(seg_start_sec) as f32,
+            );
+            player.set_speed(self.selected_speed);
+            player.load(url, expected_dur, Some(cookie), start_offset);
+            return;
+        }
+
+        // Fallback: RTSP `/cam/playback`
         let start_dt = match custom_start_sec {
             Some(sec) if sec > seg_start_sec && sec + 1 < seg_end_sec => {
                 SimpleDateTime::from_date_and_seconds(self.selected_date, sec)
             }
             _ => seg.start,
         };
-
         let start_str = start_dt.format_rtsp();
         let end_str = seg.end.format_rtsp();
         let expected_dur = seg_end_sec.saturating_sub(start_dt.seconds_of_day()).max(1) as f64;
 
-        match self.build_playback_url_for_speed(nvr, seg.channel, &start_str, &end_str) {
+        match build_playback_rtsp_url(nvr, seg.channel, &start_str, &end_str, true) {
             Ok(url) => {
                 self.active_segment_idx = Some(seg_idx);
                 self.active_clip_start_sec = start_dt.seconds_of_day();
                 self.center_timeline_on(self.active_clip_start_sec as f32);
                 player.set_speed(self.selected_speed);
-                player.load(url, expected_dur);
+                player.load(url.into(), expected_dur, None, 0.0);
             }
             Err(err) => {
-                self.error = Some(err);
+                self.error = Some(format!("Invalid playback URL: {err}"));
             }
         }
     }
@@ -782,7 +786,18 @@ impl RecordingsState {
                     .monospace()
                     .small(),
             );
-            let slider_w = (ui.available_width() - 56.0).max(80.0);
+            let cache_pct = if has_clip && telemetry.duration > 0.5 && telemetry.cache_end_secs > 0.1
+            {
+                ((telemetry.cache_end_secs / telemetry.duration) * 100.0).clamp(0.0, 100.0) as u32
+            } else {
+                0
+            };
+            let right_reserve = if cache_pct > 0 && cache_pct < 99 {
+                122.0
+            } else {
+                56.0
+            };
+            let slider_w = (ui.available_width() - right_reserve).max(80.0);
             ui.spacing_mut().slider_width = slider_w;
             let slider = ui.add_enabled(
                 has_clip,
@@ -798,6 +813,14 @@ impl RecordingsState {
                     .monospace()
                     .small(),
             );
+            if cache_pct > 0 && cache_pct < 99 {
+                ui.label(
+                    RichText::new(format!("({cache_pct}% buf)"))
+                        .monospace()
+                        .small()
+                        .weak(),
+                );
+            }
         });
 
         ui.horizontal(|ui| {
@@ -847,7 +870,6 @@ impl RecordingsState {
 
             ui.separator();
             ui.label(RichText::new("Speed:").small().weak());
-            let mut new_speed: Option<f64> = None;
             for spd in SPEEDS {
                 let is_cur = (self.selected_speed - spd).abs() < 0.05;
                 let txt = if spd.fract() == 0.0 {
@@ -856,22 +878,8 @@ impl RecordingsState {
                     format!("{spd:.1}x")
                 };
                 if ui.selectable_label(is_cur, txt).clicked() {
-                    new_speed = Some(spd);
-                }
-            }
-            if let Some(spd) = new_speed {
-                let prev_speed = self.selected_speed;
-                self.selected_speed = spd;
-                player.set_speed(spd);
-                // Switching into, out of, or between >1x speeds re-issues RTSP PLAY with the
-                // matching `Scale:` header from the current timestamp so the NVR paces smoothly.
-                let needs_scale_reopen =
-                    (prev_speed > 1.05 || spd > 1.05) && (prev_speed - spd).abs() > 0.05;
-                if needs_scale_reopen && let Some(seg_idx) = self.active_segment_idx {
-                    let resume_sec = self
-                        .active_clip_start_sec
-                        .saturating_add(telemetry.time_pos.max(0.0) as u32);
-                    self.play_segment(seg_idx, Some(resume_sec), nvr, player);
+                    self.selected_speed = spd;
+                    player.set_speed(spd);
                 }
             }
 

@@ -137,6 +137,7 @@ struct PlaybackRuntime {
     speed: f64,
     time_pos: f64,
     duration: f64,
+    cache_end_secs: f64,
     source_aspect: Option<f32>,
     has_frame: bool,
     awaiting_stream: bool,
@@ -176,7 +177,9 @@ impl PlaybackRuntime {
             init.set_option("input-vo-keyboard", "no")?;
             init.set_option("mute", "yes")?;
             init.set_option("cache", "yes")?;
-            init.set_option("demuxer-max-bytes", "64MiB")?;
+            init.set_option("demuxer-max-bytes", "128MiB")?;
+            init.set_option("demuxer-max-back-bytes", "64MiB")?;
+            init.set_option("demuxer-readahead-secs", 120.0f64)?;
             init.set_option("video-timing-offset", 0.0f64)?;
             init.set_option("demuxer-lavf-o", "rtsp_transport=tcp,stimeout=10000000")?;
             Ok(())
@@ -197,6 +200,7 @@ impl PlaybackRuntime {
             speed: 1.0,
             time_pos: 0.0,
             duration: 0.0,
+            cache_end_secs: 0.0,
             source_aspect: None,
             has_frame: false,
             awaiting_stream: false,
@@ -219,14 +223,25 @@ impl PlaybackRuntime {
             .unwrap_or(false)
     }
 
-    fn load(&mut self, url: String, expected_duration: f64) {
-        info!("Loading recording RTSP playback stream");
+    fn load(
+        &mut self,
+        url: String,
+        expected_duration: f64,
+        http_cookie: Option<String>,
+        start_offset_secs: f64,
+    ) {
+        info!(
+            is_http = http_cookie.is_some(),
+            start_offset_secs,
+            "Loading recording playback stream"
+        );
         self.drain_events();
         self.current_url = Some(url.clone());
         self.status = PlaybackStatus::Connecting;
         self.paused = false;
-        self.time_pos = 0.0;
+        self.time_pos = start_offset_secs.max(0.0);
         self.duration = expected_duration.max(0.0);
+        self.cache_end_secs = 0.0;
         self.source_aspect = None;
         self.has_frame = false;
         self.awaiting_stream = true;
@@ -234,6 +249,20 @@ impl PlaybackRuntime {
         self.eof_signaled = false;
         self.eof_pending_event = false;
         self.load_started_at = Some(Instant::now());
+
+        if let Some(cookie) = http_cookie {
+            let header = format!("Cookie: {cookie}");
+            let _ = self.mpv.set_property("http-header-fields", header);
+        } else {
+            let _ = self.mpv.set_property("http-header-fields", "");
+        }
+
+        if start_offset_secs > 0.5 {
+            let start_str = format!("+{start_offset_secs:.2}");
+            let _ = self.mpv.set_property("start", start_str);
+        } else {
+            let _ = self.mpv.set_property("start", "none");
+        }
 
         let _ = self.mpv.set_property("pause", false);
         let _ = self.mpv.set_property("speed", self.speed);
@@ -258,6 +287,7 @@ impl PlaybackRuntime {
         self.paused = false;
         self.time_pos = 0.0;
         self.duration = 0.0;
+        self.cache_end_secs = 0.0;
         self.source_aspect = None;
         self.has_frame = false;
         self.awaiting_stream = false;
@@ -389,6 +419,12 @@ impl PlaybackRuntime {
                 && dur > 0.0
             {
                 self.duration = dur;
+            }
+            if let Ok(cache_end) = self.mpv.get_property::<f64>("demuxer-cache-time")
+                && cache_end.is_finite()
+                && cache_end >= 0.0
+            {
+                self.cache_end_secs = cache_end;
             }
             if let Ok(paused) = self.mpv.get_property::<bool>("pause") {
                 self.paused = paused;
@@ -604,6 +640,7 @@ impl PlaybackRuntime {
             speed: self.speed,
             time_pos: self.time_pos,
             duration: self.duration,
+            cache_end_secs: self.cache_end_secs,
             source_aspect: self.source_aspect,
             has_frame: self.has_frame,
         }
@@ -640,11 +677,17 @@ impl MpvPlaybackPlayer {
         self.runtime.clone()
     }
 
-    pub fn load(&mut self, url: String, expected_duration: f64) {
+    pub fn load(
+        &mut self,
+        url: String,
+        expected_duration: f64,
+        http_cookie: Option<String>,
+        start_offset_secs: f64,
+    ) {
         if let Some(rt) = self.ensure_runtime()
             && let Ok(mut guard) = rt.lock()
         {
-            guard.load(url, expected_duration);
+            guard.load(url, expected_duration, http_cookie, start_offset_secs);
         }
     }
 

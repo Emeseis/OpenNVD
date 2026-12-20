@@ -1,6 +1,5 @@
 pub mod client;
 pub mod datetime;
-pub mod rtsp_proxy;
 
 use url::Url;
 
@@ -150,6 +149,19 @@ pub fn build_live_rtsp_url(
         .append_pair("subtype", &stream.subtype_id().to_string());
 
     Ok(url)
+}
+
+/// Builds an Intelbras/Dahua `/RPC_Loadfile` HTTP URL for progressive `.dav` streaming.
+pub fn build_rpc_loadfile_url(nvr: &NvrConfig, file_path: &str) -> String {
+    let normalized = if file_path.starts_with('/') {
+        file_path.to_owned()
+    } else {
+        format!("/{file_path}")
+    };
+    format!(
+        "http://{}:{}/RPC_Loadfile{}",
+        nvr.host, nvr.http_port, normalized
+    )
 }
 
 /// Builds an Intelbras/Dahua RTSP playback URL for recorded video.
