@@ -11,6 +11,9 @@ use crate::nvr::client::NvrClient;
 use crate::nvr::datetime::{
     SimpleDate, SimpleDateTime, days_in_month, format_clock_hms, format_duration_hms,
 };
+use crate::nvr::export::{
+    ExportResult, export_recording_clip, open_folder_in_file_manager,
+};
 use crate::nvr::{
     ChannelInfo, RecordingKind, RecordingSegment, build_playback_rtsp_url, build_rpc_loadfile_url,
 };
@@ -99,6 +102,19 @@ enum RecordingSearchOutcome {
     },
 }
 
+enum RecordingExportOutcome {
+    Done {
+        result: ExportResult,
+        rpc2_session: String,
+    },
+    Failed(String),
+}
+
+enum ExportBanner {
+    Success(ExportResult),
+    Error(String),
+}
+
 /// Complete UI & query state for the Phase 2 HDD Recordings & Playback view.
 pub struct RecordingsState {
     pub selected_channel: u8,
@@ -123,6 +139,9 @@ pub struct RecordingsState {
     timeline_window_start: f32,
     rpc2_session: Option<String>,
     search_rx: Option<Receiver<RecordingSearchOutcome>>,
+    exporting: bool,
+    export_rx: Option<Receiver<RecordingExportOutcome>>,
+    export_banner: Option<ExportBanner>,
 }
 
 impl RecordingsState {
@@ -151,6 +170,9 @@ impl RecordingsState {
             timeline_window_start: 0.0,
             rpc2_session: None,
             search_rx: None,
+            exporting: false,
+            export_rx: None,
+            export_banner: None,
         }
     }
 
@@ -218,7 +240,58 @@ impl RecordingsState {
         });
     }
 
+    fn start_export(&mut self, seg_idx: usize, nvr: &NvrConfig, ctx: egui::Context) {
+        if self.exporting {
+            return;
+        }
+        let Some(seg) = self.segments.get(seg_idx).cloned() else {
+            return;
+        };
+        let cfg = nvr.clone();
+        let session = self.rpc2_session.clone();
+        let (tx, rx) = mpsc::channel();
+        self.exporting = true;
+        self.export_banner = None;
+        self.export_rx = Some(rx);
+
+        thread::spawn(move || {
+            let outcome = match export_recording_clip(&cfg, session.as_deref(), &seg) {
+                Ok((result, rpc2_session)) => RecordingExportOutcome::Done {
+                    result,
+                    rpc2_session,
+                },
+                Err(err) => RecordingExportOutcome::Failed(err),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    }
+
     pub fn poll(&mut self, nvr: &NvrConfig, player: &mut PlaybackPlayer) {
+        if let Some(rx) = &self.export_rx {
+            match rx.try_recv() {
+                Ok(RecordingExportOutcome::Done {
+                    result,
+                    rpc2_session,
+                }) => {
+                    self.exporting = false;
+                    self.export_rx = None;
+                    self.rpc2_session = Some(rpc2_session);
+                    self.export_banner = Some(ExportBanner::Success(result));
+                }
+                Ok(RecordingExportOutcome::Failed(err)) => {
+                    self.exporting = false;
+                    self.export_rx = None;
+                    self.export_banner = Some(ExportBanner::Error(err));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.exporting = false;
+                    self.export_rx = None;
+                }
+            }
+        }
+
         if let Some(rx) = &self.search_rx {
             match rx.try_recv() {
                 Ok(RecordingSearchOutcome::Loaded {
@@ -650,6 +723,8 @@ impl RecordingsState {
 
         // Scrollable clip list
         let mut clicked_clip: Option<usize> = None;
+        let mut export_clip_idx: Option<usize> = None;
+        let is_exporting = self.exporting;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -682,19 +757,34 @@ impl RecordingsState {
                             (None, Some(st)) => format!("{} · {st} stream", seg.kind.label()),
                             (None, None) => seg.kind.label().to_owned(),
                         };
-                        if ui
+                        let resp = ui
                             .selectable_label(is_active, RichText::new(label).monospace().size(11.5))
-                            .on_hover_text(tooltip)
-                            .clicked()
-                        {
+                            .on_hover_text(tooltip);
+                        if resp.clicked() {
                             clicked_clip = Some(seg_idx);
                         }
+                        resp.context_menu(|ui| {
+                            if ui.button("Play Clip").clicked() {
+                                clicked_clip = Some(seg_idx);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(!is_exporting, egui::Button::new("Export Clip"))
+                                .clicked()
+                            {
+                                export_clip_idx = Some(seg_idx);
+                                ui.close();
+                            }
+                        });
                     });
                 }
             });
 
         if let Some(seg_idx) = clicked_clip {
             self.play_segment(seg_idx, None, nvr, player);
+        }
+        if let Some(seg_idx) = export_clip_idx {
+            self.start_export(seg_idx, nvr, ui.ctx().clone());
         }
     }
 
@@ -715,7 +805,8 @@ impl RecordingsState {
             player.toggle_pause();
         }
 
-        let controls_height = 68.0;
+        let banner_height = if self.export_banner.is_some() { 30.0 } else { 0.0 };
+        let controls_height = 68.0 + banner_height;
         let timeline_height = 76.0;
         let total_avail = ui.available_rect_before_wrap();
         let video_area_h = (total_avail.height() - controls_height - timeline_height - 16.0).max(160.0);
@@ -1068,6 +1159,19 @@ impl RecordingsState {
                 player.set_muted(!telemetry.muted);
             }
 
+            ui.separator();
+            if self.exporting {
+                ui.spinner();
+                ui.label(RichText::new("Exporting…").small());
+            } else if ui
+                .add_enabled(has_clip, egui::Button::new("Export Clip"))
+                .on_hover_text("Download clip to Videos/OpenNVD (remuxes to .mp4 when ffmpeg is available)")
+                .clicked()
+                && let Some(seg_idx) = self.active_segment_idx
+            {
+                self.start_export(seg_idx, nvr, ui.ctx().clone());
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(&mut self.auto_next, "Auto-next");
                 egui::ComboBox::from_id_salt("playback_aspect_ratio")
@@ -1080,6 +1184,79 @@ impl RecordingsState {
                     });
             });
         });
+
+        // Optional status banner for completed / failed clip export
+        let mut dismiss_banner = false;
+        let mut open_export_dir: Option<std::path::PathBuf> = None;
+        if let Some(banner) = &self.export_banner {
+            ui.add_space(4.0);
+            match banner {
+                ExportBanner::Success(res) => {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(22, 38, 28))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 128, 82)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let file_name = res
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("clip");
+                                let fmt_note = if res.remuxed_mp4 { "MP4" } else { "DAV" };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Exported {file_name} ({fmt_note} · {})",
+                                        res.formatted_size()
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(198, 240, 212)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss_banner = true;
+                                        }
+                                        if ui.small_button("Open Folder").clicked()
+                                            && let Some(parent) = res.path.parent()
+                                        {
+                                            open_export_dir = Some(parent.to_path_buf());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+                ExportBanner::Error(err) => {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(44, 22, 22))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(148, 56, 56)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Export failed: {err}"))
+                                        .small()
+                                        .color(Color32::from_rgb(248, 194, 194)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss_banner = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+            }
+        }
+        if let Some(dir) = open_export_dir {
+            open_folder_in_file_manager(&dir);
+        }
+        if dismiss_banner {
+            self.export_banner = None;
+        }
 
         ui.add_space(6.0);
 

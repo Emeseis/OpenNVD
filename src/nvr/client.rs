@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
 use std::time::Duration;
 
 use digest_auth::AuthContext;
@@ -186,6 +189,76 @@ impl NvrClient {
         }
 
         Ok(session)
+    }
+
+    /// Streams a recording file directly from `/RPC_Loadfile` into `dest_path` without
+    /// buffering the entire clip in memory. Automatically re-authenticates the `RPC2`
+    /// session once if the provided token expired or returned 0 bytes.
+    pub fn download_rpc_file(
+        &self,
+        session: Option<&str>,
+        file_path: &str,
+        dest_path: &Path,
+    ) -> Result<(u64, String), NvrError> {
+        let dl_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+
+        let active_session = match session {
+            Some(s) if !s.is_empty() => s.to_owned(),
+            _ => self.login_rpc2_session()?,
+        };
+
+        let url = crate::nvr::build_rpc_loadfile_url(&self.config, file_path);
+
+        match self.stream_url_with_session(&dl_client, &url, &active_session, dest_path) {
+            Ok(bytes) if bytes > 0 => Ok((bytes, active_session)),
+            Ok(_) | Err(NvrError::Unauthorized) => {
+                // Session may have expired on the NVR: re-login once and retry.
+                let fresh = self.login_rpc2_session()?;
+                let bytes = self.stream_url_with_session(&dl_client, &url, &fresh, dest_path)?;
+                if bytes == 0 {
+                    return Err(NvrError::InvalidResponse(
+                        "NVR returned 0 bytes for recording download".to_owned(),
+                    ));
+                }
+                Ok((bytes, fresh))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn stream_url_with_session(
+        &self,
+        dl_client: &Client,
+        url: &str,
+        session: &str,
+        dest_path: &Path,
+    ) -> Result<u64, NvrError> {
+        let cookie = format!("DhWebClientSessionID={session}; WebClientSessionID={session}");
+        let mut resp = dl_client
+            .get(url)
+            .header(reqwest::header::COOKIE, cookie)
+            .send()?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(NvrError::Unauthorized);
+        }
+        if !resp.status().is_success() {
+            return Err(NvrError::UnexpectedStatus(resp.status()));
+        }
+
+        let file = File::create(dest_path).map_err(|e| {
+            NvrError::InvalidResponse(format!(
+                "failed to create destination file {}: {e}",
+                dest_path.display()
+            ))
+        })?;
+        let mut writer = BufWriter::new(file);
+        let bytes = std::io::copy(&mut resp, &mut writer).map_err(|e| {
+            NvrError::InvalidResponse(format!("failed while saving recording data: {e}"))
+        })?;
+        Ok(bytes)
     }
 
     /// Queries `/cgi-bin/magicBox.cgi?action=getSystemInfo`.
