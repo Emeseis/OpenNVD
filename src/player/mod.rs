@@ -11,6 +11,10 @@ use crate::config::preset::StreamProfile;
 /// OpenGL symbol loader forwarded from `eframe::CreationContext::get_proc_address`.
 pub type GlProcAddressFn = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
+/// Maximum automatic reconnection attempts before stopping and offering a manual Retry button.
+#[cfg(feature = "mpv")]
+pub const MAX_AUTO_RETRIES: u8 = 3;
+
 /// Lifecycle state for an individual video slot player.
 #[cfg_attr(not(feature = "mpv"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +22,8 @@ pub enum PlaybackStatus {
     Idle,
     Connecting,
     Playing,
-    Error(String),
+    Retrying { attempt: u8, max_attempts: u8 },
+    Failed(String),
 }
 
 /// Desired stream target for a single layout slot.
