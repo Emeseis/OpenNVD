@@ -158,11 +158,20 @@ impl PlayerManager {
     }
 
     /// Schedules an OpenGL paint callback that renders and blits `slot_idx` into `video_rect`.
-    pub fn paint_slot(&self, painter: &egui::Painter, slot_idx: usize, video_rect: egui::Rect) {
+    ///
+    /// When `defer_resize` is true (e.g. while dragging a layout divider), FBO reallocation and
+    /// `libmpv` re-rendering are suspended and the last rendered frame is GPU-blitted smoothly.
+    pub fn paint_slot(
+        &self,
+        painter: &egui::Painter,
+        slot_idx: usize,
+        video_rect: egui::Rect,
+        defer_resize: bool,
+    ) {
         #[cfg(feature = "mpv")]
-        self.inner.paint_slot(painter, slot_idx, video_rect);
+        self.inner.paint_slot(painter, slot_idx, video_rect, defer_resize);
         #[cfg(not(feature = "mpv"))]
-        let _ = (painter, slot_idx, video_rect);
+        let _ = (painter, slot_idx, video_rect, defer_resize);
     }
 
     /// Releases all `libmpv` OpenGL render contexts and FBO/texture resources while the GL context is alive.

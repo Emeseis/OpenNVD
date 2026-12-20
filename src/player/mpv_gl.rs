@@ -16,6 +16,7 @@ use super::{GlProcAddressFn, PlaybackStatus, SlotSnapshot, StreamRequest, ensure
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const CONNECT_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 
 struct GlProcCtx {
     loader: GlProcAddressFn,
@@ -137,6 +138,8 @@ struct SlotRuntime {
     saw_start_file: bool,
     load_started_at: Option<Instant>,
     retry_at: Option<Instant>,
+    resize_deferred: bool,
+    pending_resize: Option<((i32, i32), Instant)>,
 }
 
 // SAFETY: `SlotRuntime` is only accessed while holding its `Mutex`. All OpenGL calls
@@ -197,6 +200,8 @@ impl SlotRuntime {
             saw_start_file: false,
             load_started_at: None,
             retry_at: None,
+            resize_deferred: false,
+            pending_resize: None,
         })
     }
 
@@ -405,7 +410,12 @@ impl SlotRuntime {
         Ok(())
     }
 
-    fn render_and_blit(&mut self, info: egui::PaintCallbackInfo, gl: &glow::Context) {
+    fn render_and_blit(
+        &mut self,
+        info: egui::PaintCallbackInfo,
+        gl: &glow::Context,
+        defer_resize: bool,
+    ) {
         if self.current_request.is_none() {
             return;
         }
@@ -420,22 +430,90 @@ impl SlotRuntime {
         let target_w = vp.width_px.max(1);
         let target_h = vp.height_px.max(1);
 
-        let needs_resize = self
+        let fbo_size_matches = self
             .fbo
             .as_ref()
-            .is_none_or(|fbo| fbo.width != target_w || fbo.height != target_h);
+            .is_some_and(|fbo| fbo.width == target_w && fbo.height == target_h);
 
-        if needs_resize {
-            if let Some(old_fbo) = self.fbo.take() {
-                unsafe { old_fbo.destroy(gl) };
-            }
+        let mut fbo_recreated = false;
+        let mut suspend_mpv_render = false;
+
+        if self.fbo.is_none() {
             match unsafe { SlotFbo::create(gl, target_w, target_h) } {
-                Ok(fbo) => self.fbo = Some(fbo),
+                Ok(fbo) => {
+                    self.fbo = Some(fbo);
+                    fbo_recreated = true;
+                }
                 Err(err) => {
                     error!("{err}");
                     self.status = PlaybackStatus::Error(err);
                     return;
                 }
+            }
+        } else if !fbo_size_matches {
+            if defer_resize {
+                // While actively dragging a divider, keep the existing FBO and GPU-blit it smoothly.
+                self.resize_deferred = true;
+                self.pending_resize = None;
+                suspend_mpv_render = true;
+            } else if self.resize_deferred {
+                // Drag just finished: reallocate once at the exact final size immediately.
+                self.resize_deferred = false;
+                self.pending_resize = None;
+                if let Some(old_fbo) = self.fbo.take() {
+                    unsafe { old_fbo.destroy(gl) };
+                }
+                match unsafe { SlotFbo::create(gl, target_w, target_h) } {
+                    Ok(fbo) => {
+                        self.fbo = Some(fbo);
+                        fbo_recreated = true;
+                    }
+                    Err(err) => {
+                        error!("{err}");
+                        self.status = PlaybackStatus::Error(err);
+                        return;
+                    }
+                }
+            } else {
+                // Debounce continuous window/sidebar resizes so we only reallocate once settled.
+                let now = Instant::now();
+                let ready = match self.pending_resize {
+                    Some((size, since)) if size == (target_w, target_h) => {
+                        now.duration_since(since) >= RESIZE_DEBOUNCE
+                    }
+                    _ => {
+                        self.pending_resize = Some(((target_w, target_h), now));
+                        self.egui_ctx.request_repaint_after(RESIZE_DEBOUNCE);
+                        false
+                    }
+                };
+
+                if ready {
+                    self.pending_resize = None;
+                    if let Some(old_fbo) = self.fbo.take() {
+                        unsafe { old_fbo.destroy(gl) };
+                    }
+                    match unsafe { SlotFbo::create(gl, target_w, target_h) } {
+                        Ok(fbo) => {
+                            self.fbo = Some(fbo);
+                            fbo_recreated = true;
+                        }
+                        Err(err) => {
+                            error!("{err}");
+                            self.status = PlaybackStatus::Error(err);
+                            return;
+                        }
+                    }
+                } else {
+                    suspend_mpv_render = true;
+                }
+            }
+        } else {
+            self.resize_deferred = false;
+            self.pending_resize = None;
+            if defer_resize {
+                // Even slots whose size did not change pause mpv drawing during divider drag for max UI fluidity.
+                suspend_mpv_render = true;
             }
         }
 
@@ -446,34 +524,38 @@ impl SlotRuntime {
             return;
         };
 
-        let update_requested = self.needs_render.swap(false, Ordering::AcqRel);
-        let mut should_draw_mpv = needs_resize && self.has_frame;
+        if !suspend_mpv_render {
+            let update_requested = self.needs_render.swap(false, Ordering::AcqRel);
+            let mut should_draw_mpv = fbo_recreated && self.has_frame;
 
-        if update_requested {
-            match render_ctx.update() {
-                Ok(flags) => {
-                    if (flags & mpv_render_update::Frame) != 0 {
-                        should_draw_mpv = true;
+            if update_requested {
+                match render_ctx.update() {
+                    Ok(flags) => {
+                        if (flags & mpv_render_update::Frame) != 0 {
+                            should_draw_mpv = true;
+                        }
+                    }
+                    Err(err) => {
+                        debug!(?err, "mpv render_context.update returned error");
                     }
                 }
-                Err(err) => {
-                    debug!(?err, "mpv render_context.update returned error");
-                }
             }
-        }
 
-        if should_draw_mpv && !self.awaiting_stream {
-            // `flip = true` maps video top-down coordinates to OpenGL bottom-up FBO coordinates.
-            if let Err(err) = render_ctx.render::<GlProcCtx>(fbo.gl_id(), fbo.width, fbo.height, true) {
-                debug!(?err, "mpv render failed");
-            } else {
-                let vo_ready = self
-                    .mpv
-                    .get_property::<bool>("vo-configured")
-                    .unwrap_or(false);
-                if vo_ready {
-                    self.has_frame = true;
-                    self.status = PlaybackStatus::Playing;
+            if should_draw_mpv && !self.awaiting_stream {
+                // `flip = true` maps video top-down coordinates to OpenGL bottom-up FBO coordinates.
+                if let Err(err) =
+                    render_ctx.render::<GlProcCtx>(fbo.gl_id(), fbo.width, fbo.height, true)
+                {
+                    debug!(?err, "mpv render failed");
+                } else {
+                    let vo_ready = self
+                        .mpv
+                        .get_property::<bool>("vo-configured")
+                        .unwrap_or(false);
+                    if vo_ready {
+                        self.has_frame = true;
+                        self.status = PlaybackStatus::Playing;
+                    }
                 }
             }
         }
@@ -631,7 +713,13 @@ impl MpvPlayerManager {
             .unwrap_or_default()
     }
 
-    pub fn paint_slot(&self, painter: &egui::Painter, slot_idx: usize, video_rect: egui::Rect) {
+    pub fn paint_slot(
+        &self,
+        painter: &egui::Painter,
+        slot_idx: usize,
+        video_rect: egui::Rect,
+        defer_resize: bool,
+    ) {
         let Some(slot_arc) = self.slots.get(slot_idx) else {
             return;
         };
@@ -639,7 +727,7 @@ impl MpvPlayerManager {
 
         let callback = egui_glow::CallbackFn::new(move |info, glow_painter| {
             if let Ok(mut slot) = slot_arc.lock() {
-                slot.render_and_blit(info, glow_painter.gl());
+                slot.render_and_blit(info, glow_painter.gl(), defer_resize);
             }
         });
 

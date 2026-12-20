@@ -591,6 +591,7 @@ impl OpenNvdApp {
         preset_aspect: AspectRatioMode,
         slot_rect: Rect,
         is_maximized: bool,
+        defer_resize: bool,
     ) {
         let interaction = ui.interact(
             slot_rect,
@@ -694,7 +695,8 @@ impl OpenNvdApp {
 
         // OpenGL libmpv render callback inside video_rect
         if !self.config.nvr.password.is_empty() {
-            self.player.paint_slot(painter, slot_idx, video_rect);
+            self.player
+                .paint_slot(painter, slot_idx, video_rect, defer_resize);
         }
 
         // Subtle border around active video area
@@ -814,7 +816,7 @@ impl OpenNvdApp {
         painter: &egui::Painter,
         divider: LayoutDivider,
         divider_idx: usize,
-    ) {
+    ) -> bool {
         let hit_rect = divider.rect.expand(2.0);
         let response = ui
             .interact(
@@ -875,6 +877,8 @@ impl OpenNvdApp {
             ),
         };
         painter.rect_filled(handle_rect, 2.0, handle_color);
+
+        response.dragged()
     }
 
     fn draw_live_grid(&mut self, ui: &mut egui::Ui) {
@@ -903,6 +907,7 @@ impl OpenNvdApp {
                 preset.aspect_ratio,
                 available,
                 true,
+                false,
             );
             return;
         }
@@ -911,8 +916,11 @@ impl OpenNvdApp {
         let computed = compute_layout(available, preset.layout, 8.0, splits);
 
         // Process dividers before slot interactions so grabbing a divider always wins cleanly.
+        let mut dragging_divider = false;
         for (div_idx, divider) in computed.dividers.into_iter().enumerate() {
-            self.draw_layout_divider(ui, &painter, divider, div_idx);
+            if self.draw_layout_divider(ui, &painter, divider, div_idx) {
+                dragging_divider = true;
+            }
         }
 
         for (idx, slot_rect) in computed.slots.into_iter().enumerate() {
@@ -925,6 +933,7 @@ impl OpenNvdApp {
                     preset.aspect_ratio,
                     slot_rect,
                     false,
+                    dragging_divider,
                 );
             }
         }
