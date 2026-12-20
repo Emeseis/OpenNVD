@@ -112,6 +112,9 @@ pub struct RecordingsState {
     last_loaded: Option<(u8, SimpleDate)>,
     active_segment_idx: Option<usize>,
     active_clip_start_sec: u32,
+    active_clip_base_offset: f64,
+    active_clip_total_duration: f64,
+    active_is_http: bool,
     aspect_ratio: AspectRatioMode,
     selected_speed: f64,
     dragging_seek_pos: Option<f64>,
@@ -137,6 +140,9 @@ impl RecordingsState {
             last_loaded: None,
             active_segment_idx: None,
             active_clip_start_sec: 0,
+            active_clip_base_offset: 0.0,
+            active_clip_total_duration: 0.0,
+            active_is_http: false,
             aspect_ratio: AspectRatioMode::SixteenByNine,
             selected_speed: 1.0,
             dragging_seek_pos: None,
@@ -279,55 +285,134 @@ impl RecordingsState {
             return;
         };
 
-        let (seg_start_sec, seg_end_sec) = seg.day_span_secs(self.selected_date);
+        let (seg_start_sec, _seg_end_sec) = seg.day_span_secs(self.selected_date);
+        let total_dur = seg.duration_secs().max(1) as f64;
+        let requested_offset = custom_start_sec
+            .map(|sec| sec.saturating_sub(seg_start_sec))
+            .unwrap_or(0) as f64;
 
-        // Prefer fast progressive HTTP streaming via `/RPC_Loadfile` (3x+ LAN speed with all frames,
-        // instant RAM-cached seeking, and smooth 2x/4x/8x playback), falling back to RTSP playback
-        // if the NVR did not provide an RPC2 session or file path.
-        if let Some(session) = &self.rpc2_session
+        // If starting near the beginning (<= 5s offset) and RPC2 HTTP streaming is available,
+        // stream the full `.dav` progressively at ~3x LAN speed with all 25fps frames and
+        // smooth 2x/4x/8x playback. If jumping deep into a long clip, jump directly via RTSP.
+        if requested_offset <= 5.0
+            && let Some(session) = &self.rpc2_session
             && !seg.file_path.is_empty()
         {
             let url = build_rpc_loadfile_url(nvr, &seg.file_path);
             let cookie = format!("DhWebClientSessionID={session}; WebClientSessionID={session}");
-            let start_offset = custom_start_sec
-                .map(|sec| sec.saturating_sub(seg_start_sec))
-                .unwrap_or(0) as f64;
-            let expected_dur = seg.duration_secs() as f64;
 
             self.active_segment_idx = Some(seg_idx);
             self.active_clip_start_sec = seg_start_sec;
+            self.active_clip_base_offset = 0.0;
+            self.active_clip_total_duration = total_dur;
+            self.active_is_http = true;
             self.dragging_seek_pos = None;
-            self.center_timeline_on(
-                custom_start_sec.unwrap_or(seg_start_sec) as f32,
-            );
+            self.center_timeline_on(custom_start_sec.unwrap_or(seg_start_sec) as f32);
             player.set_speed(self.selected_speed);
-            player.load(url, expected_dur, Some(cookie), start_offset);
+            player.load(url, total_dur, Some(cookie), requested_offset);
             return;
         }
 
-        // Fallback: RTSP `/cam/playback`
-        let start_dt = match custom_start_sec {
-            Some(sec) if sec > seg_start_sec && sec + 1 < seg_end_sec => {
-                SimpleDateTime::from_date_and_seconds(self.selected_date, sec)
-            }
-            _ => seg.start,
+        self.play_segment_rtsp_at(seg_idx, requested_offset, nvr, player);
+    }
+
+    fn play_segment_rtsp_at(
+        &mut self,
+        seg_idx: usize,
+        offset_secs: f64,
+        nvr: &NvrConfig,
+        player: &mut PlaybackPlayer,
+    ) {
+        let Some(seg) = self.segments.get(seg_idx).cloned() else {
+            return;
+        };
+
+        let (seg_start_sec, seg_end_sec) = seg.day_span_secs(self.selected_date);
+        let total_dur = seg.duration_secs().max(1) as f64;
+        let clamped_offset = offset_secs.clamp(0.0, (total_dur - 1.0).max(0.0));
+        let abs_start_sec = seg_start_sec
+            .saturating_add(clamped_offset as u32)
+            .min(seg_end_sec.saturating_sub(1));
+
+        let start_dt = if abs_start_sec > seg_start_sec {
+            SimpleDateTime::from_date_and_seconds(self.selected_date, abs_start_sec)
+        } else {
+            seg.start
         };
         let start_str = start_dt.format_rtsp();
         let end_str = seg.end.format_rtsp();
-        let expected_dur = seg_end_sec.saturating_sub(start_dt.seconds_of_day()).max(1) as f64;
+        let remaining_dur = (total_dur - clamped_offset).max(1.0);
 
         match build_playback_rtsp_url(nvr, seg.channel, &start_str, &end_str, true) {
             Ok(url) => {
                 self.active_segment_idx = Some(seg_idx);
-                self.active_clip_start_sec = start_dt.seconds_of_day();
-                self.center_timeline_on(self.active_clip_start_sec as f32);
+                self.active_clip_start_sec = seg_start_sec;
+                self.active_clip_base_offset = clamped_offset;
+                self.active_clip_total_duration = total_dur;
+                self.active_is_http = false;
+                self.dragging_seek_pos = None;
+                self.center_timeline_on(abs_start_sec as f32);
+                // RTSP playback on NVD 1404 P paces at 1x, so cap speed at 1x during RTSP seeks.
+                if self.selected_speed > 1.0 {
+                    self.selected_speed = 1.0;
+                }
                 player.set_speed(self.selected_speed);
-                player.load(url.into(), expected_dur, None, 0.0);
+                player.load(url.into(), remaining_dur, None, 0.0);
             }
             Err(err) => {
                 self.error = Some(format!("Invalid playback URL: {err}"));
             }
         }
+    }
+
+    /// Seeks inside the currently loaded clip:
+    /// - Instant RAM-cached seek when within the buffered portion of an HTTP `.dav` stream.
+    /// - Instant server-side RTSP jump when seeking into an unbuffered future timestamp.
+    fn seek_in_active_clip(
+        &mut self,
+        target_clip_pos: f64,
+        nvr: &NvrConfig,
+        player: &mut PlaybackPlayer,
+        telemetry: &crate::player::PlaybackTelemetry,
+    ) {
+        let Some(seg_idx) = self.active_segment_idx else {
+            return;
+        };
+        let total_dur = self.effective_clip_duration(telemetry);
+        let target = target_clip_pos.clamp(0.0, (total_dur - 0.5).max(0.0));
+
+        if self.active_is_http {
+            let fully_cached =
+                telemetry.cache_end_secs > 0.5 && telemetry.cache_end_secs >= total_dur - 1.5;
+            if fully_cached || target <= telemetry.cache_end_secs {
+                player.seek_absolute(target);
+            } else {
+                // Target is beyond what has downloaded so far: jump directly on the NVR via RTSP.
+                self.play_segment_rtsp_at(seg_idx, target, nvr, player);
+            }
+        } else if target <= 1.0 && self.rpc2_session.is_some() {
+            // Seeking back to the very start restores fast HTTP streaming with >1x speed support.
+            self.play_segment(seg_idx, None, nvr, player);
+        } else {
+            self.play_segment_rtsp_at(seg_idx, target, nvr, player);
+        }
+    }
+
+    fn effective_clip_duration(&self, telemetry: &crate::player::PlaybackTelemetry) -> f64 {
+        if self.active_is_http {
+            telemetry
+                .duration
+                .max(self.active_clip_total_duration)
+                .max(1.0)
+        } else {
+            let from_rtsp = self.active_clip_base_offset + telemetry.duration;
+            from_rtsp.max(self.active_clip_total_duration).max(1.0)
+        }
+    }
+
+    fn effective_clip_pos(&self, telemetry: &crate::player::PlaybackTelemetry) -> f64 {
+        (self.active_clip_base_offset + telemetry.time_pos.max(0.0))
+            .clamp(0.0, self.effective_clip_duration(telemetry))
     }
 
     fn play_adjacent(&mut self, delta: isize, nvr: &NvrConfig, player: &mut PlaybackPlayer) {
@@ -730,12 +815,17 @@ impl RecordingsState {
             .map(|c| format!("CH{} · {}", c.channel, c.name))
             .unwrap_or_else(|| format!("CH{}", self.selected_channel));
 
+        let clip_total_dur = self.effective_clip_duration(&telemetry);
+        let clip_cur_pos = self.effective_clip_pos(&telemetry);
+
         let current_clock = if self.active_segment_idx.is_some() {
             let cur_sec = self
                 .active_clip_start_sec
-                .saturating_add(telemetry.time_pos.max(0.0) as u32);
-            let buf_tag = if telemetry.duration > 0.5 && telemetry.cache_end_secs > 0.1 {
-                let pct = ((telemetry.cache_end_secs / telemetry.duration) * 100.0)
+                .saturating_add(clip_cur_pos as u32);
+            let mode_tag = if !self.active_is_http {
+                " · RTSP".to_owned()
+            } else if clip_total_dur > 0.5 && telemetry.cache_end_secs > 0.1 {
+                let pct = ((telemetry.cache_end_secs / clip_total_dur) * 100.0)
                     .clamp(0.0, 100.0) as u32;
                 if pct < 99 {
                     format!(" · buf {pct}%")
@@ -751,7 +841,7 @@ impl RecordingsState {
                 format_clock_hms(cur_sec),
                 telemetry.speed,
                 self.aspect_ratio.label(),
-                buf_tag
+                mode_tag
             )
         } else {
             format!("{}  [{}]", self.selected_date, self.aspect_ratio.label())
@@ -790,43 +880,119 @@ impl RecordingsState {
 
         ui.add_space(6.0);
 
-        // 2. Transport Controls & Clip Scrubber
+        // 2. Transport Controls & Buffered Clip Scrubber
         let has_clip = self.active_segment_idx.is_some();
-        let duration = telemetry.duration.max(1.0);
-        let mut seek_pos = self
+        let display_pos = self
             .dragging_seek_pos
-            .unwrap_or(telemetry.time_pos)
-            .clamp(0.0, duration);
+            .unwrap_or(clip_cur_pos)
+            .clamp(0.0, clip_total_dur);
+        let mut pending_seek: Option<f64> = None;
 
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format_duration_hms(seek_pos as u32))
+                RichText::new(format_duration_hms(display_pos as u32))
                     .monospace()
                     .small(),
             );
-            let slider_w = (ui.available_width() - 56.0).max(80.0);
-            ui.spacing_mut().slider_width = slider_w;
-            let slider = ui.add_enabled(
-                has_clip,
-                egui::Slider::new(&mut seek_pos, 0.0..=duration)
-                    .show_value(false)
-                    .clamping(egui::SliderClamping::Always),
+
+            let bar_w = (ui.available_width() - 56.0).max(80.0);
+            let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                Vec2::new(bar_w, 18.0),
+                if has_clip {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::hover()
+                },
             );
-            if slider.dragged() {
-                self.dragging_seek_pos = Some(seek_pos);
-            } else if slider.drag_stopped() {
-                let target = self.dragging_seek_pos.take().unwrap_or(seek_pos);
-                player.seek_absolute(target);
-            } else if slider.changed() {
-                self.dragging_seek_pos = None;
-                player.seek_absolute(seek_pos);
+            let p = ui.painter_at(bar_rect);
+            let track_rect = Rect::from_center_size(bar_rect.center(), Vec2::new(bar_rect.width(), 6.0));
+            p.rect_filled(track_rect, 3.0, Color32::from_rgb(38, 44, 56));
+
+            if has_clip && clip_total_dur > 0.0 {
+                // Buffered cache portion (YouTube-style light gray bar)
+                if self.active_is_http && telemetry.cache_end_secs > 0.1 {
+                    let cache_frac = (telemetry.cache_end_secs / clip_total_dur).clamp(0.0, 1.0) as f32;
+                    let cache_rect = Rect::from_min_size(
+                        track_rect.min,
+                        Vec2::new(track_rect.width() * cache_frac, track_rect.height()),
+                    );
+                    p.rect_filled(cache_rect, 3.0, Color32::from_rgb(86, 98, 118));
+                }
+
+                // Played portion (blue)
+                let pos_frac = (display_pos / clip_total_dur).clamp(0.0, 1.0) as f32;
+                let played_rect = Rect::from_min_size(
+                    track_rect.min,
+                    Vec2::new(track_rect.width() * pos_frac, track_rect.height()),
+                );
+                p.rect_filled(played_rect, 3.0, Color32::from_rgb(76, 152, 236));
+
+                // Draggable thumb
+                let thumb_x = track_rect.left() + track_rect.width() * pos_frac;
+                let thumb_r = if bar_resp.hovered() || bar_resp.dragged() {
+                    7.0
+                } else {
+                    5.5
+                };
+                p.circle_filled(
+                    Pos2::new(thumb_x, track_rect.center().y),
+                    thumb_r,
+                    Color32::from_rgb(232, 240, 250),
+                );
+                p.circle_stroke(
+                    Pos2::new(thumb_x, track_rect.center().y),
+                    thumb_r,
+                    Stroke::new(1.2, Color32::from_rgb(36, 72, 124)),
+                );
+
+                // Hover tooltip with exact clip timestamp
+                if let Some(hover_pos) = bar_resp.hover_pos() {
+                    let hfrac = ((hover_pos.x - track_rect.left()) / track_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    let hsecs = (hfrac as f64 * clip_total_dur) as u32;
+                    let hint = if self.active_is_http && (hsecs as f64) <= telemetry.cache_end_secs {
+                        format!("{} (cached)", format_duration_hms(hsecs))
+                    } else {
+                        format_duration_hms(hsecs)
+                    };
+                    bar_resp.clone().on_hover_text_at_pointer(hint);
+                }
+
+                let pointer_to_secs = |x: f32| -> f64 {
+                    let frac = ((x - track_rect.left()) / track_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    frac as f64 * clip_total_dur
+                };
+
+                if bar_resp.dragged()
+                    && let Some(pos) = bar_resp.interact_pointer_pos()
+                {
+                    self.dragging_seek_pos = Some(pointer_to_secs(pos.x));
+                } else if bar_resp.drag_stopped() {
+                    let target = self.dragging_seek_pos.take().unwrap_or(display_pos);
+                    pending_seek = Some(target);
+                } else if bar_resp.clicked()
+                    && let Some(pos) = bar_resp.interact_pointer_pos()
+                {
+                    self.dragging_seek_pos = None;
+                    pending_seek = Some(pointer_to_secs(pos.x));
+                }
             }
+
             ui.label(
-                RichText::new(format_duration_hms(telemetry.duration.max(0.0) as u32))
-                    .monospace()
-                    .small(),
+                RichText::new(format_duration_hms(if has_clip {
+                    clip_total_dur as u32
+                } else {
+                    0
+                }))
+                .monospace()
+                .small(),
             );
         });
+
+        if let Some(target) = pending_seek {
+            self.seek_in_active_clip(target, nvr, player, &telemetry);
+        }
 
         ui.horizontal(|ui| {
             if ui
@@ -839,7 +1005,7 @@ impl RecordingsState {
                 .add_enabled(has_clip, egui::Button::new("⏪ -10s"))
                 .clicked()
             {
-                player.seek_relative(-10.0);
+                self.seek_in_active_clip(clip_cur_pos - 10.0, nvr, player, &telemetry);
             }
             let play_label = if telemetry.paused || !has_clip {
                 "▶ Play"
@@ -857,7 +1023,7 @@ impl RecordingsState {
                 .add_enabled(has_clip, egui::Button::new("⏩ +10s"))
                 .clicked()
             {
-                player.seek_relative(10.0);
+                self.seek_in_active_clip(clip_cur_pos + 10.0, nvr, player, &telemetry);
             }
             if ui
                 .add_enabled(has_clip, egui::Button::new("⏭ Next"))
@@ -871,6 +1037,7 @@ impl RecordingsState {
             {
                 player.stop();
                 self.active_segment_idx = None;
+                self.dragging_seek_pos = None;
             }
 
             ui.separator();
@@ -882,7 +1049,14 @@ impl RecordingsState {
                 } else {
                     format!("{spd:.1}x")
                 };
-                if ui.selectable_label(is_cur, txt).clicked() {
+                let enabled = self.active_is_http || !has_clip || spd <= 1.0;
+                if ui
+                    .add_enabled(enabled, egui::Button::selectable(is_cur, txt))
+                    .on_disabled_hover_text(
+                        "Fast-forward (>1x) requires HTTP cached mode; play from start to re-enable",
+                    )
+                    .clicked()
+                {
                     self.selected_speed = spd;
                     player.set_speed(spd);
                 }
@@ -921,7 +1095,7 @@ impl RecordingsState {
         telemetry: &crate::player::PlaybackTelemetry,
     ) {
         let playhead_sec = self.active_segment_idx.map(|_| {
-            (self.active_clip_start_sec as f32 + telemetry.time_pos.max(0.0) as f32)
+            (self.active_clip_start_sec as f32 + self.effective_clip_pos(telemetry) as f32)
                 .clamp(0.0, 86_400.0)
         });
 

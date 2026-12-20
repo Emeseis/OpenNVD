@@ -325,6 +325,7 @@ impl PlaybackRuntime {
         let _ = self.mpv.set_property("mute", muted);
     }
 
+    #[allow(dead_code)]
     fn seek_relative(&mut self, delta_secs: f64) {
         if self.current_url.is_none() {
             return;
@@ -755,6 +756,7 @@ impl MpvPlaybackPlayer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn seek_relative(&mut self, delta_secs: f64) {
         if let Some(rt) = &self.runtime
             && let Ok(mut guard) = rt.lock()

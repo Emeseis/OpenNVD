@@ -289,6 +289,7 @@ impl PlaybackPlayer {
         let _ = muted;
     }
 
+    #[allow(dead_code)]
     pub fn seek_relative(&mut self, delta_secs: f64) {
         #[cfg(feature = "mpv")]
         self.inner.seek_relative(delta_secs);
