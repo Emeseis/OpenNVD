@@ -130,6 +130,14 @@ impl PlayerManager {
         self.inner.reconnect_all();
     }
 
+    /// Forces a reconnect on a single slot index.
+    pub fn reconnect_slot(&mut self, slot_idx: usize) {
+        #[cfg(feature = "mpv")]
+        self.inner.reconnect_slot(slot_idx);
+        #[cfg(not(feature = "mpv"))]
+        let _ = slot_idx;
+    }
+
     /// Polls playback state, aspect ratio telemetry, and handles automatic reconnection timers.
     pub fn poll(&mut self) {
         #[cfg(feature = "mpv")]

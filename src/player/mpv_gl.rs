@@ -7,6 +7,8 @@ use eframe::egui;
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 use libmpv2::Mpv;
+use libmpv2::events::Event;
+use libmpv2::mpv_end_file_reason;
 use libmpv2::render::{OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType, mpv_render_update};
 use tracing::{debug, error, info, warn};
 
@@ -131,6 +133,8 @@ struct SlotRuntime {
     status: PlaybackStatus,
     source_aspect: Option<f32>,
     has_frame: bool,
+    awaiting_stream: bool,
+    saw_start_file: bool,
     load_started_at: Option<Instant>,
     retry_at: Option<Instant>,
 }
@@ -189,9 +193,22 @@ impl SlotRuntime {
             status: PlaybackStatus::Idle,
             source_aspect: None,
             has_frame: false,
+            awaiting_stream: false,
+            saw_start_file: false,
             load_started_at: None,
             retry_at: None,
         })
+    }
+
+    fn drain_events(&mut self) {
+        while self.mpv.wait_event(0.0).is_some() {}
+    }
+
+    fn current_mpv_path_matches(&self, expected_url: &str) -> bool {
+        self.mpv
+            .get_property::<String>("path")
+            .map(|p| p == expected_url)
+            .unwrap_or(false)
     }
 
     fn load_stream(&mut self, request: StreamRequest) {
@@ -200,10 +217,13 @@ impl SlotRuntime {
             stream = request.stream.label(),
             "Loading live RTSP stream into mpv slot"
         );
+        self.drain_events();
         self.current_request = Some(request.clone());
         self.status = PlaybackStatus::Connecting;
         self.source_aspect = None;
         self.has_frame = false;
+        self.awaiting_stream = true;
+        self.saw_start_file = false;
         self.load_started_at = Some(Instant::now());
         self.retry_at = None;
 
@@ -212,6 +232,7 @@ impl SlotRuntime {
             self.status = PlaybackStatus::Error(format!("loadfile failed: {err}"));
             self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
         }
+        self.egui_ctx.request_repaint();
     }
 
     fn stop_stream(&mut self) {
@@ -219,21 +240,26 @@ impl SlotRuntime {
             debug!("Stopping mpv slot");
             let _ = self.mpv.command("stop", &[]);
         }
+        self.drain_events();
         self.current_request = None;
         self.status = PlaybackStatus::Idle;
         self.source_aspect = None;
         self.has_frame = false;
+        self.awaiting_stream = false;
+        self.saw_start_file = false;
         self.load_started_at = None;
         self.retry_at = None;
     }
 
     fn poll(&mut self) {
         let Some(req) = self.current_request.clone() else {
+            self.drain_events();
             return;
         };
 
         // Handle scheduled automatic reconnect after a disconnect or error.
         if let Some(retry_at) = self.retry_at {
+            self.drain_events();
             if Instant::now() >= retry_at {
                 info!(channel = req.channel, "Retrying RTSP stream connection");
                 self.load_stream(req);
@@ -241,16 +267,88 @@ impl SlotRuntime {
             return;
         }
 
+        // Consume mpv lifecycle events so channel/stream switches never misreport the previous
+        // stream's `vo-configured` state as ready for the newly requested channel.
+        while let Some(ev) = self.mpv.wait_event(0.0) {
+            match ev {
+                Ok(Event::StartFile) => {
+                    if self.current_mpv_path_matches(&req.url) {
+                        self.saw_start_file = true;
+                    }
+                }
+                Ok(Event::FileLoaded | Event::VideoReconfig) => {
+                    if self.current_mpv_path_matches(&req.url) {
+                        self.saw_start_file = true;
+                    }
+                }
+                Ok(Event::PlaybackRestart) => {
+                    if self.current_mpv_path_matches(&req.url) {
+                        self.saw_start_file = true;
+                        self.awaiting_stream = false;
+                        self.status = PlaybackStatus::Playing;
+                        self.needs_render.store(true, Ordering::Release);
+                        self.egui_ctx.request_repaint();
+                    }
+                }
+                Ok(Event::EndFile(reason)) => {
+                    // Ignore `EndFile(Stop)` caused by replacing an old stream with a new `loadfile`.
+                    let is_current_stream = self.saw_start_file || !self.awaiting_stream;
+                    let is_unexpected_end =
+                        reason == mpv_end_file_reason::Error || reason == mpv_end_file_reason::Eof;
+                    if is_current_stream && is_unexpected_end {
+                        warn!(
+                            channel = req.channel,
+                            reason,
+                            "RTSP stream ended unexpectedly; scheduling retry"
+                        );
+                        self.has_frame = false;
+                        self.awaiting_stream = true;
+                        self.saw_start_file = false;
+                        self.status = PlaybackStatus::Error("Disconnected — retrying…".to_owned());
+                        self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let path_matches = self.current_mpv_path_matches(&req.url);
         let vo_configured = self
             .mpv
             .get_property::<bool>("vo-configured")
             .unwrap_or(false);
+        let core_idle = self.mpv.get_property::<bool>("core-idle").unwrap_or(true);
         let idle_active = self
             .mpv
             .get_property::<bool>("idle-active")
             .unwrap_or(false);
 
-        if vo_configured {
+        if self.awaiting_stream {
+            // Fallback guard if mpv already started decoding the exact requested path.
+            if self.saw_start_file && path_matches && vo_configured && !core_idle {
+                self.awaiting_stream = false;
+                self.status = PlaybackStatus::Playing;
+                self.needs_render.store(true, Ordering::Release);
+            } else if idle_active {
+                let elapsed = self
+                    .load_started_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or(CONNECT_GRACE_PERIOD);
+                if elapsed >= CONNECT_GRACE_PERIOD {
+                    warn!(
+                        channel = req.channel,
+                        "RTSP stream failed to open; scheduling retry"
+                    );
+                    self.has_frame = false;
+                    self.status = PlaybackStatus::Error("Connection failed — retrying…".to_owned());
+                    self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
+                }
+            }
+            return;
+        }
+
+        if vo_configured && path_matches {
             if self.status != PlaybackStatus::Playing {
                 self.status = PlaybackStatus::Playing;
             }
@@ -261,20 +359,14 @@ impl SlotRuntime {
                 self.source_aspect = Some(aspect as f32);
             }
         } else if idle_active {
-            // Give libmpv a brief grace window after `loadfile` before treating `idle-active` as a drop.
-            let elapsed = self
-                .load_started_at
-                .map(|t| t.elapsed())
-                .unwrap_or(CONNECT_GRACE_PERIOD);
-            if elapsed >= CONNECT_GRACE_PERIOD {
-                warn!(
-                    channel = req.channel,
-                    "RTSP stream disconnected or failed to open; scheduling retry"
-                );
-                self.has_frame = false;
-                self.status = PlaybackStatus::Error("Disconnected — retrying…".to_owned());
-                self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
-            }
+            warn!(
+                channel = req.channel,
+                "RTSP stream became idle; scheduling retry"
+            );
+            self.has_frame = false;
+            self.awaiting_stream = true;
+            self.status = PlaybackStatus::Error("Disconnected — retrying…".to_owned());
+            self.retry_at = Some(Instant::now() + RECONNECT_DELAY);
         }
     }
 
@@ -370,7 +462,7 @@ impl SlotRuntime {
             }
         }
 
-        if should_draw_mpv {
+        if should_draw_mpv && !self.awaiting_stream {
             // `flip = true` maps video top-down coordinates to OpenGL bottom-up FBO coordinates.
             if let Err(err) = render_ctx.render::<GlProcCtx>(fbo.gl_id(), fbo.width, fbo.height, true) {
                 debug!(?err, "mpv render failed");
@@ -504,6 +596,15 @@ impl MpvPlayerManager {
             {
                 slot.load_stream(req);
             }
+        }
+    }
+
+    pub fn reconnect_slot(&mut self, slot_idx: usize) {
+        if let Some(slot_arc) = self.slots.get(slot_idx)
+            && let Ok(mut slot) = slot_arc.lock()
+            && let Some(req) = slot.current_request.clone()
+        {
+            slot.load_stream(req);
         }
     }
 
