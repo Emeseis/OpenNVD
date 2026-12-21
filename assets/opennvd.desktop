@@ -8,3 +8,4 @@ Terminal=false
 Categories=AudioVideo;Video;Network;Utility;
 Keywords=NVR;NVD;Intelbras;CCTV;RTSP;Cameras;
 StartupNotify=true
+StartupWMClass=opennvd

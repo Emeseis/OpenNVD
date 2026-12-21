@@ -112,6 +112,7 @@ cargo build --release
 ```bash
 install -Dm755 target/release/opennvd ~/.local/bin/opennvd
 install -Dm644 assets/opennvd.svg ~/.local/share/icons/hicolor/scalable/apps/opennvd.svg
+install -Dm644 assets/opennvd.png ~/.local/share/icons/hicolor/256x256/apps/opennvd.png
 install -Dm644 assets/opennvd.desktop ~/.local/share/applications/opennvd.desktop
 update-desktop-database ~/.local/share/applications
 ```

@@ -28,11 +28,18 @@ fn main() -> eframe::Result {
         }
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OpenNVD")
+        .with_app_id("opennvd")
+        .with_inner_size([1280.0, 720.0])
+        .with_min_inner_size([800.0, 480.0]);
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/opennvd.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OpenNVD")
-            .with_inner_size([1280.0, 720.0])
-            .with_min_inner_size([800.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 
