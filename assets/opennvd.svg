@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b2638"/>
+      <stop offset="100%" stop-color="#0f1520"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5ca8ff"/>
+      <stop offset="100%" stop-color="#2c6ed5"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)" stroke="#334663" stroke-width="3"/>
+  <!-- 1+2 camera grid motif -->
+  <rect x="20" y="26" width="52" height="76" rx="8" fill="#172233" stroke="url(#accent)" stroke-width="3"/>
+  <rect x="78" y="26" width="30" height="35" rx="6" fill="#172233" stroke="#4d678c" stroke-width="2.5"/>
+  <rect x="78" y="67" width="30" height="35" rx="6" fill="#172233" stroke="#4d678c" stroke-width="2.5"/>
+  <!-- Camera lens inside primary viewport -->
+  <circle cx="46" cy="64" r="16" fill="#0f1724" stroke="url(#accent)" stroke-width="3"/>
+  <circle cx="46" cy="64" r="7" fill="url(#accent)"/>
+  <circle cx="49" cy="61" r="2.2" fill="#dcecff"/>
+  <!-- Live recording status dot -->
+  <circle cx="29" cy="36" r="4" fill="#48d680"/>
+</svg>

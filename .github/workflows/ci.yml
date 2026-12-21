@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (with & without libmpv)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libmpv-dev libclang-dev pkg-config \
+            libgl-dev libegl-dev libxkbcommon-dev \
+            libwayland-dev libx11-dev libfontconfig-dev libfreetype-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests (full libmpv build)
+        run: cargo test
+
+      - name: Check build without libmpv feature
+        run: cargo check --no-default-features
+
+  windows:
+    name: Windows (cross-platform UI & NVR check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests (without libmpv feature)
+        run: cargo test --no-default-features
+
+      - name: Check release build (without libmpv feature)
+        run: cargo check --release --no-default-features

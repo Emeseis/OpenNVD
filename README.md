@@ -1,79 +1,135 @@
 # OpenNVD
 
-Native, open-source desktop client focused on **Intelbras NVD** network video recorders (developed and tested against the **NVD 1404 P** on LAN).
+Native, lightweight, open-source desktop client focused on **Intelbras NVD** network video recorders (developed and tested against the **NVD 1404 P** on LAN).
 
-Designed to be lightweight, fast, and cross-platform (**Linux** and **Windows**), with zero desktop-environment lock-in.
+Built in **Rust** with **`egui` (`eframe` / `glow`)** and **`libmpv`**, designed from day one to run cleanly across **Linux** and **Windows** with zero desktop-environment lock-in and no proprietary cloud/P2P dependency.
 
-## Goals & Roadmap
+## Features (v0.1.0)
 
-### Phase 1 — Live View (Priority 1)
-- **Clickable Presets** storing:
-  - Preset name
-  - Layout mode (`1` fullscreen, `2` side-by-side, `3` featured `1+2`, `4` grid `2×2`)
-  - Channel-to-slot mapping and stream profile (`Main` / `Extra`)
-  - **Per-preset aspect ratio** (`16:9`, `Original`, `Fill`, `4:3`) so streams never open squished in `4:3`
-- Responsive layouts that adapt cleanly when resizing the window
-- Hardware-accelerated RTSP playback via `libmpv` rendered directly inside `egui` (`eframe` / `glow`)
+### Live View
+- **Hardware-accelerated multi-camera RTSP playback** (`libmpv` + OpenGL FBO rendering, `hwdec=auto-safe`, low-latency TCP transport, muted by default).
+- **Clickable Presets** persisted in TOML (`~/.config/opennvd/config.toml` on Linux, `%APPDATA%\opennvd\config.toml` on Windows):
+  - Create from layout templates (`1` Fullscreen, `2` Side by Side, `3` Featured `1+2`, `4` Grid `2×2`) or clone existing presets.
+  - Right-click presets to **Edit**, **Duplicate**, or **Delete** (with instant **Undo** banner).
+  - Reorder presets with `↑`/`↓` (saved immediately), with explicit contextual **Save / Undo** for per-preset edits.
+- **Per-camera Aspect Ratio (`16:9`, `Original`, `Fill`, `4:3`)** saved per slot inside each preset — fixes streams opening squished in `4:3`.
+- **Smooth draggable layout dividers** between camera slots (saved per preset, double-click a divider to reset), using deferred FBO reallocation + GPU `glBlitFramebuffer` scaling for stutter-free dragging.
+- **Double-click any camera** to maximize it instantaneously without reconnecting (`Esc` or double-click again to restore).
+- **Bounded auto-retries** (stops retrying disconnected/empty channels after 3 attempts and presents a manual **Retry** button).
+- **Instant native-resolution PNG Snapshots** (`Right-click → Save Snapshot (.png)` → `Pictures/OpenNVD`).
+- **Auto-connect in background** to fetch recorder model (`updateSerial`), NVR clock, and channel names via Intelbras/Dahua HTTP CGI Digest Authentication.
 
-### Phase 2 — Recordings & Playback (Priority 2)
-- Query recordings stored on the NVR hard drive via the Intelbras/Dahua HTTP CGI API (`mediaFileFind.cgi`) with HTTP Digest Authentication
-- Calendar and timeline browsing
-- Playback over RTSP/HTTP with seek and speed controls
+### HDD Recordings & Playback
+- **Monthly Calendar Picker** synced with the NVR clock (`getCurrentTime`) and channel selector.
+- **Intelbras/Dahua `mediaFileFind.cgi` search** with automatic classification of **Motion / Event** (orange) and **Continuous** (blue) clips.
+- **Interactive 24-Hour Timeline** with zoom levels (`24h`, `6h`, `2h`, `30m`), horizontal panning, hover timestamp tooltip, and direct click-to-play.
+- **Fast progressive HTTP `.dav` playback** via `/RPC2_Login` + `/RPC_Loadfile` into `libmpv`'s RAM cache (~3× LAN speed with all 25 fps frames), enabling **smooth `0.5×`–`8×` playback**, optional audio unmute, **YouTube-style buffered scrubber**, and **hybrid RTSP jumping** when seeking into unbuffered future timestamps.
+- **Background Export Clip** (`Export Clip` button or right-click any clip in the list) saving directly to `Videos/OpenNVD` and losslessly remuxing to `.mp4` via `ffmpeg` (automatic `.dav` fallback if `ffmpeg` is not installed), plus **Open Folder** and **Snapshot** capture.
+
+## Shortcuts & Controls
+
+| Shortcut / Action | Behavior |
+|---|---|
+| `Ctrl+B` | Hide / show sidebar |
+| `F11` | Toggle window fullscreen |
+| `Esc` | Exit maximized camera slot (or exit fullscreen) |
+| `Space` | Play / Pause in Recordings view |
+| Double-click camera | Maximize / restore camera slot in Live View |
+| Right-click camera | Aspect ratio, stream (`Main`/`Extra`), channel, maximize, snapshot, reconnect |
+| Drag divider / Double-click divider | Resize camera split / reset to default split |
+| Right-click preset | Edit, Duplicate, Delete preset |
+| Right-click recording clip | Play or Export clip |
+
+## Tested Hardware
+
+- **Intelbras NVD 1404 P** (LAN, H.265/HEVC 1080p@25fps PoE & Wi-Fi cameras)
 
 ## Architecture
 
-- **Language:** Rust
-- **UI & Windowing:** `egui` via `eframe` (`glow` OpenGL backend)
-- **Video Engine:** `libmpv` (`libmpv2` OpenGL render API)
-- **NVR Control API:** Intelbras / Dahua HTTP CGI with Digest Authentication (`reqwest` + `digest_auth`)
-- **Configuration:** Cross-platform TOML config via `directories` (`~/.config/opennvd/config.toml` on Linux, `%APPDATA%\opennvd\config.toml` on Windows)
-
 ```text
 src/
-├── main.rs            # Application entry point, logging, eframe launch
-├── app.rs             # Top-level egui application state & UI shell
+├── main.rs              # Application entry point, LC_NUMERIC=C guard, eframe launch
+├── app.rs               # Top-level egui shell, Live View grid, preset dialogs, fullscreen
 ├── config/
-│   ├── mod.rs         # Persistent AppConfig (NVR connection + presets)
-│   └── preset.rs      # Preset, LayoutKind, StreamProfile, AspectRatioMode
+│   ├── mod.rs           # Cross-platform TOML AppConfig persistence (`directories`)
+│   └── preset.rs        # Preset, LayoutKind, StreamProfile, AspectRatioMode, SlotAssignment
 ├── nvr/
-│   ├── mod.rs         # NVR domain types & RTSP URL builders (live & playback)
-│   └── client.rs      # Intelbras/Dahua HTTP CGI client with Digest Auth
+│   ├── mod.rs           # NVR domain types & RTSP / RPC_Loadfile URL builders
+│   ├── client.rs        # HTTP CGI Digest Auth (`mediaFileFind`, `ChannelTitle`) & `RPC2_Login`
+│   ├── datetime.rs      # Lightweight Gregorian calendar & NVR timestamp utilities
+│   └── export.rs        # Background clip downloader, lossless ffmpeg MP4 remux, PNG snapshots
 ├── player/
-│   └── mod.rs         # Video playback engine abstraction (libmpv OpenGL target)
+│   ├── mod.rs           # PlayerManager & PlaybackPlayer facade (`mpv` feature flag)
+│   ├── mpv_gl.rs        # Multi-slot live libmpv2 OpenGL FBO renderer with deferred resize
+│   └── playback.rs      # Dedicated recording playback libmpv2 engine (seek, speed, RAM cache)
 └── ui/
-    ├── mod.rs         # UI helpers
-    └── layout.rs      # Responsive 1..4 slot geometry & aspect-ratio fitting
+    ├── mod.rs           # UI module exports
+    ├── layout.rs        # Responsive 1..4 slot geometry, draggable dividers & aspect fitting
+    └── playback.rs      # Recordings view (calendar, 24h timeline, hybrid scrubber, export UI)
 ```
 
 ## Building from Source
 
 ### Fedora Linux
 
-Install the Rust toolchain, `libmpv` development headers, `clang-devel` (for `bindgen`), and OpenGL/Wayland/X11 headers:
-
 ```bash
-sudo dnf install rust cargo mpv mpv-devel clang-devel \
+sudo dnf install rust cargo mpv mpv-devel clang-devel ffmpeg \
   mesa-libGL-devel mesa-libEGL-devel wayland-devel \
   libxkbcommon-devel libX11-devel fontconfig-devel freetype-devel
 ```
 
+### Ubuntu / Debian
+
+```bash
+sudo apt install cargo rustc libmpv-dev libclang-dev pkg-config ffmpeg \
+  libgl-dev libegl-dev libxkbcommon-dev libwayland-dev \
+  libx11-dev libfontconfig-dev libfreetype-dev
+```
+
+### Arch Linux
+
+```bash
+sudo pacman -S rust mpv clang ffmpeg mesa wayland libxkbcommon libx11 fontconfig freetype2
+```
+
+### Windows
+
+Install the Rust toolchain (MSVC) and provide `libmpv` (`mpv-2.dll` / headers) on your include/library path (or verify the UI & NVR modules without `libmpv` using `--no-default-features`). Optional `ffmpeg.exe` on `PATH` enables lossless `.mp4` clip export.
+
 ### Build & Run
 
 ```bash
+# Development build
 cargo run
+
+# Optimized release build (recommended for daily use)
+cargo build --release
+./target/release/opennvd
 ```
 
-To verify compilation of the UI and NVR modules without linking `libmpv`:
+### Linux Desktop Integration (Optional)
 
 ```bash
+install -Dm755 target/release/opennvd ~/.local/bin/opennvd
+install -Dm644 assets/opennvd.svg ~/.local/share/icons/hicolor/scalable/apps/opennvd.svg
+install -Dm644 assets/opennvd.desktop ~/.local/share/applications/opennvd.desktop
+update-desktop-database ~/.local/share/applications
+```
+
+### Tests
+
+```bash
+cargo test
 cargo check --no-default-features
 ```
 
-### Running Tests
+## Roadmap (v0.2.0+)
 
-```bash
-cargo test --no-default-features
-```
+- Multi-NVR profile support
+- Monthly calendar indicators for days with stored recordings
+- Synchronized multi-channel playback
+- Optional PTZ controls and live event alerts
+- Pre-built Linux (AppImage/Flatpak) and Windows releases
 
 ## License
 

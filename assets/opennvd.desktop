@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenNVD
+Comment=Native open-source client for Intelbras NVD series recorders
+Exec=opennvd
+Icon=opennvd
+Terminal=false
+Categories=AudioVideo;Video;Network;Utility;
+Keywords=NVR;NVD;Intelbras;CCTV;RTSP;Cameras;
+StartupNotify=true
