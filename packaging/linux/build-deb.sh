@@ -29,6 +29,10 @@ fi
 install -Dm644 "${REPO_ROOT}/assets/opennvd.desktop" "${PKG_ROOT}/usr/share/applications/opennvd.desktop"
 install -Dm644 "${REPO_ROOT}/assets/opennvd.svg" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/opennvd.svg"
 install -Dm644 "${REPO_ROOT}/assets/opennvd.png" "${PKG_ROOT}/usr/share/icons/hicolor/256x256/apps/opennvd.png"
+install -Dm644 "${REPO_ROOT}/assets/io.github.emeseis.opennvd.metainfo.xml" "${PKG_ROOT}/usr/share/metainfo/io.github.emeseis.opennvd.metainfo.xml"
+bash "${REPO_ROOT}/packaging/linux/make-swcatalog.sh" \
+  "${REPO_ROOT}/assets/io.github.emeseis.opennvd.metainfo.xml" \
+  "${PKG_ROOT}/usr/share/swcatalog/xml/io.github.emeseis.opennvd.xml"
 install -Dm644 "${REPO_ROOT}/LICENSE" "${PKG_ROOT}/usr/share/doc/opennvd/copyright"
 install -Dm644 "${REPO_ROOT}/README.md" "${PKG_ROOT}/usr/share/doc/opennvd/README.md"
 
@@ -60,6 +64,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+fi
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli refresh-cache --force >/dev/null 2>&1 || appstreamcli refresh --force >/dev/null 2>&1 || true
 fi
 EOF
 chmod 0755 "${PKG_ROOT}/DEBIAN/postinst"

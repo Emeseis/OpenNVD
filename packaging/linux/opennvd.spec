@@ -23,6 +23,8 @@ install -Dm755 "%{_binary_path}" "%{buildroot}%{_bindir}/opennvd"
 install -Dm644 "%{_repo_root}/assets/opennvd.desktop" "%{buildroot}%{_datadir}/applications/opennvd.desktop"
 install -Dm644 "%{_repo_root}/assets/opennvd.svg" "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/opennvd.svg"
 install -Dm644 "%{_repo_root}/assets/opennvd.png" "%{buildroot}%{_datadir}/icons/hicolor/256x256/apps/opennvd.png"
+install -Dm644 "%{_repo_root}/assets/io.github.emeseis.opennvd.metainfo.xml" "%{buildroot}%{_datadir}/metainfo/io.github.emeseis.opennvd.metainfo.xml"
+install -Dm644 "%{_swcatalog_path}" "%{buildroot}%{_datadir}/swcatalog/xml/io.github.emeseis.opennvd.xml"
 install -Dm644 "%{_repo_root}/LICENSE" "%{buildroot}%{_licensedir}/opennvd/LICENSE"
 install -Dm644 "%{_repo_root}/README.md" "%{buildroot}%{_docdir}/opennvd/README.md"
 
@@ -33,3 +35,5 @@ install -Dm644 "%{_repo_root}/README.md" "%{buildroot}%{_docdir}/opennvd/README.
 %{_datadir}/applications/opennvd.desktop
 %{_datadir}/icons/hicolor/scalable/apps/opennvd.svg
 %{_datadir}/icons/hicolor/256x256/apps/opennvd.png
+%{_datadir}/metainfo/io.github.emeseis.opennvd.metainfo.xml
+%{_datadir}/swcatalog/xml/io.github.emeseis.opennvd.xml

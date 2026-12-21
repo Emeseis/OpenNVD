@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.emeseis.opennvd</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>OpenNVD</name>
+  <summary>Native desktop client for Intelbras NVD network video recorders</summary>
+  <summary xml:lang="pt_BR">Cliente desktop nativo para gravadores de vídeo Intelbras NVD</summary>
+
+  <developer id="io.github.emeseis">
+    <name>OpenNVD Contributors</name>
+  </developer>
+
+  <description>
+    <p>
+      OpenNVD is a lightweight, open-source native desktop client focused on Intelbras NVD
+      network video recorders, built in Rust with egui and libmpv without proprietary cloud
+      or P2P dependencies.
+    </p>
+    <ul>
+      <li>Hardware-accelerated multi-camera live RTSP playback (1 to 4 cameras with customizable presets and draggable split dividers)</li>
+      <li>Per-camera aspect ratio controls, double-click maximize, F11 fullscreen, and native PNG snapshots</li>
+      <li>HDD recording calendar, interactive 24-hour zoomable timeline, fast progressive playback (0.5x to 8x), and MP4/DAV clip export</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">opennvd.desktop</launchable>
+  <provides>
+    <id>opennvd.desktop</id>
+  </provides>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+
+  <keywords>
+    <keyword>NVR</keyword>
+    <keyword>NVD</keyword>
+    <keyword>Intelbras</keyword>
+    <keyword>CCTV</keyword>
+    <keyword>RTSP</keyword>
+    <keyword>Cameras</keyword>
+  </keywords>
+
+  <url type="homepage">https://github.com/Emeseis/OpenNVD</url>
+  <url type="bugtracker">https://github.com/Emeseis/OpenNVD/issues</url>
+  <url type="vcs-browser">https://github.com/Emeseis/OpenNVD</url>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.1" date="2026-12-21">
+      <description>
+        <p>Minimalist circular app icon and automated cross-platform release packages.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>Initial public release with Live View, presets, snapshots, and HDD recording playback.</p>
+      </description>
+    </release>
+  </releases>
+</component>

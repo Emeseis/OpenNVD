@@ -28,11 +28,18 @@ if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "${STAGED_BIN}" || true
 fi
 
+# Generate AppStream catalog XML for KDE Discover / GNOME Software integration.
+SWCATALOG_XML="${WORK_DIR}/io.github.emeseis.opennvd.xml"
+bash "${REPO_ROOT}/packaging/linux/make-swcatalog.sh" \
+  "${REPO_ROOT}/assets/io.github.emeseis.opennvd.metainfo.xml" \
+  "${SWCATALOG_XML}"
+
 rpmbuild -bb \
   --define "_topdir ${WORK_DIR}" \
   --define "_tmppath ${WORK_DIR}/tmp" \
   --define "_app_version ${RPM_VERSION}" \
   --define "_binary_path ${STAGED_BIN}" \
+  --define "_swcatalog_path ${SWCATALOG_XML}" \
   --define "_repo_root ${REPO_ROOT}" \
   "${REPO_ROOT}/packaging/linux/opennvd.spec"
 

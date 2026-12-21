@@ -4,7 +4,25 @@ Native, lightweight, open-source desktop client focused on **Intelbras NVD** net
 
 Built in **Rust** with **`egui` (`eframe` / `glow`)** and **`libmpv`**, designed from day one to run cleanly across **Linux** and **Windows** with zero desktop-environment lock-in and no proprietary cloud/P2P dependency.
 
-## Features (v0.1.0)
+## Download & Installation
+
+Pre-built packages for Linux and Windows (along with `SHA256SUMS.txt`) are published automatically on the **[GitHub Releases](https://github.com/Emeseis/OpenNVD/releases)** page:
+
+- **Fedora (`x86_64`)** — includes desktop entry, icons, and AppStream metadata for KDE Discover / GNOME Software:
+  ```bash
+  sudo dnf install ./opennvd-<version>-1.fedora.x86_64.rpm
+  ```
+- **Ubuntu / Debian / Mint (`amd64`)** — includes desktop entry, icons, and AppStream metadata:
+  ```bash
+  sudo apt install ./opennvd_<version>_amd64.deb
+  ```
+- **Other Linux distros (`x86_64`)** — download `opennvd-<version>-linux-x86_64.tar.gz`, extract, and run `./install.sh` (or `./uninstall.sh` to remove). Requires `libmpv` installed on your distro.
+- **Windows (`x86_64`)** — bundled with `libmpv-2.dll`, native app icon, and no console window:
+  - **Installer:** `OpenNVD-<version>-windows-x86_64-setup.exe` (English & Português BR, per-user or system-wide, Start Menu/Desktop shortcuts & uninstaller).
+  - **Portable:** `opennvd-<version>-windows-x86_64-portable.zip` (extract and run `opennvd.exe`).
+  - *Note:* Windows builds are currently unsigned; if Windows SmartScreen warns on first launch, click **More info → Run anyway** (you can verify downloads against `SHA256SUMS.txt`).
+
+## Features
 
 ### Live View
 - **Hardware-accelerated multi-camera RTSP playback** (`libmpv` + OpenGL FBO rendering, `hwdec=auto-safe`, low-latency TCP transport, muted by default).
@@ -66,6 +84,10 @@ src/
     ├── mod.rs           # UI module exports
     ├── layout.rs        # Responsive 1..4 slot geometry, draggable dividers & aspect fitting
     └── playback.rs      # Recordings view (calendar, 24h timeline, hybrid scrubber, export UI)
+
+assets/                  # Round SVG/PNG/ICO app icons, .desktop entry & AppStream MetaInfo
+packaging/               # Fedora .rpm, Debian/Ubuntu .deb, Linux tarball & Windows Inno Setup scripts
+.github/workflows/       # CI checks & automated cross-platform GitHub Releases
 ```
 
 ## Building from Source
@@ -94,7 +116,7 @@ sudo pacman -S rust mpv clang ffmpeg mesa wayland libxkbcommon libx11 fontconfig
 
 ### Windows
 
-Install the Rust toolchain (MSVC) and provide `libmpv` (`mpv-2.dll` / headers) on your include/library path (or verify the UI & NVR modules without `libmpv` using `--no-default-features`). Optional `ffmpeg.exe` on `PATH` enables lossless `.mp4` clip export.
+Install the Rust toolchain (MSVC) and provide `libmpv-2.dll` + its MSVC import library `mpv.lib` (see `.github/workflows/release.yml` for the automated setup using `mpv-dev-x86_64`, or verify the UI & NVR modules without `libmpv` using `--no-default-features`). Optional `ffmpeg.exe` on `PATH` enables lossless `.mp4` clip export.
 
 ### Build & Run
 
@@ -130,7 +152,7 @@ cargo check --no-default-features
 - Monthly calendar indicators for days with stored recordings
 - Synchronized multi-channel playback
 - Optional PTZ controls and live event alerts
-- Pre-built Linux (AppImage/Flatpak) and Windows releases
+- Flatpak / AppImage distribution and code-signed Windows releases
 
 ## License
 
