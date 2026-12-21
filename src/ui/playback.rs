@@ -12,7 +12,7 @@ use crate::nvr::datetime::{
     SimpleDate, SimpleDateTime, days_in_month, format_clock_hms, format_duration_hms,
 };
 use crate::nvr::export::{
-    ExportResult, export_recording_clip, open_folder_in_file_manager,
+    ExportResult, export_recording_clip, open_folder_in_file_manager, prepare_snapshot_path,
 };
 use crate::nvr::{
     ChannelInfo, RecordingKind, RecordingSegment, build_playback_rtsp_url, build_rpc_loadfile_url,
@@ -112,6 +112,7 @@ enum RecordingExportOutcome {
 
 enum ExportBanner {
     Success(ExportResult),
+    SnapshotSaved(std::path::PathBuf),
     Error(String),
 }
 
@@ -265,6 +266,19 @@ impl RecordingsState {
             let _ = tx.send(outcome);
             ctx.request_repaint();
         });
+    }
+
+    fn take_playback_snapshot(&mut self, player: &PlaybackPlayer) {
+        match prepare_snapshot_path(self.selected_channel, "playback")
+            .and_then(|path| player.take_snapshot(&path).map(|()| path))
+        {
+            Ok(path) => {
+                self.export_banner = Some(ExportBanner::SnapshotSaved(path));
+            }
+            Err(err) => {
+                self.export_banner = Some(ExportBanner::Error(format!("Snapshot failed: {err}")));
+            }
+        }
     }
 
     pub fn poll(&mut self, nvr: &NvrConfig, player: &mut PlaybackPlayer) {
@@ -849,6 +863,7 @@ impl RecordingsState {
         );
 
         // Right-click context menu on playback video
+        let mut take_snap_from_menu = false;
         video_resp.context_menu(|ui| {
             ui.menu_button("Aspect Ratio", |ui| {
                 for mode in AspectRatioMode::ALL {
@@ -868,6 +883,16 @@ impl RecordingsState {
                     player.toggle_pause();
                     ui.close();
                 }
+                if ui
+                    .add_enabled(
+                        telemetry.has_frame,
+                        egui::Button::new("Save Snapshot (.png)"),
+                    )
+                    .clicked()
+                {
+                    take_snap_from_menu = true;
+                    ui.close();
+                }
                 if ui.button("Stop").clicked() {
                     player.stop();
                     self.active_segment_idx = None;
@@ -875,6 +900,9 @@ impl RecordingsState {
                 }
             }
         });
+        if take_snap_from_menu {
+            self.take_playback_snapshot(player);
+        }
 
         // Placeholder / loading overlay when no video frame is drawn yet
         if !telemetry.has_frame {
@@ -1160,6 +1188,13 @@ impl RecordingsState {
             }
 
             ui.separator();
+            if ui
+                .add_enabled(telemetry.has_frame, egui::Button::new("Snapshot"))
+                .on_hover_text("Save native-resolution PNG snapshot to Pictures/OpenNVD")
+                .clicked()
+            {
+                self.take_playback_snapshot(player);
+            }
             if self.exporting {
                 ui.spinner();
                 ui.label(RichText::new("Exporting…").small());
@@ -1219,6 +1254,37 @@ impl RecordingsState {
                                         }
                                         if ui.small_button("Open Folder").clicked()
                                             && let Some(parent) = res.path.parent()
+                                        {
+                                            open_export_dir = Some(parent.to_path_buf());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+                ExportBanner::SnapshotSaved(path) => {
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(22, 38, 28))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 128, 82)))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let file_name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("snapshot.png");
+                                ui.label(
+                                    RichText::new(format!("Snapshot saved: {file_name}"))
+                                        .small()
+                                        .color(Color32::from_rgb(198, 240, 212)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            dismiss_banner = true;
+                                        }
+                                        if ui.small_button("Open Folder").clicked()
+                                            && let Some(parent) = path.parent()
                                         {
                                             open_export_dir = Some(parent.to_path_buf());
                                         }

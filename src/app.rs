@@ -11,6 +11,7 @@ use tracing::{error, info};
 use crate::config::AppConfig;
 use crate::config::preset::{AspectRatioMode, LayoutKind, Preset, SlotAssignment, StreamProfile};
 use crate::nvr::datetime::SimpleDateTime;
+use crate::nvr::export::prepare_snapshot_path;
 use crate::nvr::{ChannelInfo, SystemInfo, build_live_rtsp_url, client::NvrClient};
 use crate::player::{self, PlaybackPlayer, PlaybackStatus, PlayerManager, StreamRequest};
 use crate::ui::layout::{
@@ -38,6 +39,7 @@ enum SlotContextAction {
     SetStream(StreamProfile),
     SetChannel(u8),
     ToggleMaximize,
+    Snapshot(u8),
     Reconnect,
 }
 
@@ -78,6 +80,7 @@ pub struct OpenNvdApp {
     saved_config: AppConfig,
     view_mode: ViewMode,
     sidebar_visible: bool,
+    is_fullscreen: bool,
     channels: Vec<ChannelInfo>,
     system_info: Option<SystemInfo>,
     status_message: String,
@@ -119,6 +122,7 @@ impl OpenNvdApp {
             saved_config,
             view_mode: ViewMode::Live,
             sidebar_visible: true,
+            is_fullscreen: false,
             channels,
             system_info: None,
             status_message: mpv_status,
@@ -138,6 +142,11 @@ impl OpenNvdApp {
         }
 
         app
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        self.is_fullscreen = fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
     }
 
     fn channel_label(&self, channel: u8) -> String {
@@ -474,6 +483,18 @@ impl OpenNvdApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let fs_label = if self.is_fullscreen {
+                        "Exit Fullscreen"
+                    } else {
+                        "Fullscreen"
+                    };
+                    if ui
+                        .button(fs_label)
+                        .on_hover_text("Toggle window fullscreen (F11)")
+                        .clicked()
+                    {
+                        self.set_fullscreen(ui.ctx(), !self.is_fullscreen);
+                    }
                     if ui.button("NVR Settings").clicked() {
                         self.show_settings = true;
                     }
@@ -789,6 +810,24 @@ impl OpenNvdApp {
                     Some(slot_idx)
                 };
             }
+            SlotContextAction::Snapshot(channel) => {
+                match prepare_snapshot_path(channel, "live")
+                    .and_then(|path| self.player.take_snapshot(slot_idx, &path).map(|()| path))
+                {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("snapshot.png");
+                        info!(path = %path.display(), "Saved live camera snapshot");
+                        self.status_message = format!("Snapshot saved: {name}");
+                    }
+                    Err(err) => {
+                        error!(%err, "Live snapshot failed");
+                        self.status_message = format!("Snapshot failed: {err}");
+                    }
+                }
+            }
             SlotContextAction::Reconnect => {
                 self.player.reconnect_slot(slot_idx);
             }
@@ -866,6 +905,16 @@ impl OpenNvdApp {
             };
             if ui.button(max_label).clicked() {
                 context_action = Some(SlotContextAction::ToggleMaximize);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    snapshot.has_frame,
+                    egui::Button::new("Save Snapshot (.png)"),
+                )
+                .clicked()
+            {
+                context_action = Some(SlotContextAction::Snapshot(slot.channel));
                 ui.close();
             }
             if ui.button("Reconnect Slot").clicked() {
@@ -1503,8 +1552,20 @@ impl OpenNvdApp {
 
 impl eframe::App for OpenNvdApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(fs) = ui.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = fs;
+        }
         if ui.input(|i| i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::B)) {
             self.sidebar_visible = !self.sidebar_visible;
+        }
+        if ui.input(|i| i.key_pressed(Key::F11)) {
+            self.set_fullscreen(ui.ctx(), !self.is_fullscreen);
+        } else if self.is_fullscreen
+            && self.maximized_slot.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            self.set_fullscreen(ui.ctx(), false);
         }
 
         self.poll_nvr_probe();

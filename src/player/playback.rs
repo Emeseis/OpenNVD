@@ -1,4 +1,5 @@
 use std::ffi::{CString, c_void};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -819,6 +820,25 @@ impl MpvPlaybackPlayer {
             rect: video_rect,
             callback: Arc::new(callback),
         });
+    }
+
+    pub fn take_snapshot(&self, dest_path: &Path) -> Result<(), String> {
+        let Some(rt) = self.runtime.as_ref() else {
+            return Err("No recording is currently playing".to_owned());
+        };
+        let guard = rt
+            .lock()
+            .map_err(|_| "Failed to lock playback player".to_owned())?;
+        if !guard.has_frame {
+            return Err("No video frame available yet".to_owned());
+        }
+        let path_str = dest_path
+            .to_str()
+            .ok_or_else(|| "Snapshot path is not valid UTF-8".to_owned())?;
+        guard
+            .mpv
+            .command("screenshot-to-file", &[path_str, "video"])
+            .map_err(|err| format!("libmpv screenshot failed: {err}"))
     }
 
     pub fn shutdown(&mut self, gl: Option<&glow::Context>) {

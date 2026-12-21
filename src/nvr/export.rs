@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use directories::UserDirs;
 use tracing::{info, warn};
@@ -8,6 +9,7 @@ use tracing::{info, warn};
 use crate::config::NvrConfig;
 use crate::nvr::RecordingSegment;
 use crate::nvr::client::NvrClient;
+use crate::nvr::datetime::{SimpleDate, SimpleDateTime};
 
 /// Result of exporting a single NVR recording clip to disk.
 #[derive(Debug, Clone)]
@@ -29,6 +31,56 @@ impl ExportResult {
             format!("{} B", self.bytes)
         }
     }
+}
+
+/// Returns the default cross-platform directory for saved snapshots (`~/Pictures/OpenNVD`
+/// on Linux, `%USERPROFILE%\Pictures\OpenNVD` on Windows).
+pub fn default_snapshot_dir() -> PathBuf {
+    let base = UserDirs::new()
+        .and_then(|u| {
+            u.picture_dir()
+                .map(Path::to_path_buf)
+                .or_else(|| u.download_dir().map(Path::to_path_buf))
+                .or_else(|| Some(u.home_dir().to_path_buf()))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("OpenNVD")
+}
+
+/// Prepares the snapshot folder and returns a unique `.png` destination path.
+pub fn prepare_snapshot_path(channel: u8, tag: &str) -> Result<PathBuf, String> {
+    let dir = default_snapshot_dir();
+    fs::create_dir_all(&dir).map_err(|err| {
+        format!(
+            "Failed to create snapshot folder {}: {err}",
+            dir.display()
+        )
+    })?;
+
+    let stem = build_snapshot_stem(channel, tag, current_utc_datetime());
+    Ok(unique_path(&dir, &stem, "png"))
+}
+
+fn current_utc_datetime() -> SimpleDateTime {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let date = SimpleDate::approx_today_utc();
+    let secs_of_day = (secs % 86_400) as u32;
+    SimpleDateTime::from_date_and_seconds(date, secs_of_day)
+}
+
+pub fn build_snapshot_stem(channel: u8, tag: &str, ts: SimpleDateTime) -> String {
+    format!(
+        "CH{}_{}_{}_{:02}-{:02}-{:02}",
+        channel,
+        tag,
+        ts.date.format_iso(),
+        ts.hour,
+        ts.minute,
+        ts.second
+    )
 }
 
 /// Returns the default cross-platform directory for exported clips (`~/Videos/OpenNVD` on Linux,
@@ -199,5 +251,8 @@ mod tests {
         assert_eq!(stem, "CH1_2026-12-20_01-25-37_to_01-25-55");
         assert!(!stem.contains(':'));
         assert!(!stem.contains('/'));
+
+        let snap = build_snapshot_stem(1, "live", seg.start);
+        assert_eq!(snap, "CH1_live_2026-12-20_01-25-37");
     }
 }

@@ -1,4 +1,5 @@
 use std::ffi::{CString, c_void};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -734,6 +735,24 @@ impl MpvPlayerManager {
         {
             slot.load_stream(req, true);
         }
+    }
+
+    pub fn take_snapshot(&self, slot_idx: usize, dest_path: &Path) -> Result<(), String> {
+        let Some(slot_arc) = self.slots.get(slot_idx) else {
+            return Err("Camera slot is not active".to_owned());
+        };
+        let slot = slot_arc
+            .lock()
+            .map_err(|_| "Failed to lock camera slot".to_owned())?;
+        if !slot.has_frame {
+            return Err("No video frame available yet".to_owned());
+        }
+        let path_str = dest_path
+            .to_str()
+            .ok_or_else(|| "Snapshot path is not valid UTF-8".to_owned())?;
+        slot.mpv
+            .command("screenshot-to-file", &[path_str, "video"])
+            .map_err(|err| format!("libmpv screenshot failed: {err}"))
     }
 
     pub fn poll(&mut self) {

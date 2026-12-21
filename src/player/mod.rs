@@ -4,6 +4,7 @@ mod mpv_gl;
 mod playback;
 
 use std::ffi::{CStr, c_void};
+use std::path::Path;
 use std::sync::Arc;
 
 use eframe::{egui, glow};
@@ -143,6 +144,19 @@ impl PlayerManager {
         self.inner.reconnect_slot(slot_idx);
         #[cfg(not(feature = "mpv"))]
         let _ = slot_idx;
+    }
+
+    /// Saves a native-resolution PNG snapshot of a live camera slot to `dest_path`.
+    pub fn take_snapshot(&self, slot_idx: usize, dest_path: &Path) -> Result<(), String> {
+        #[cfg(feature = "mpv")]
+        {
+            self.inner.take_snapshot(slot_idx, dest_path)
+        }
+        #[cfg(not(feature = "mpv"))]
+        {
+            let _ = (slot_idx, dest_path);
+            Err("libmpv feature disabled".to_owned())
+        }
     }
 
     /// Polls playback state, aspect ratio telemetry, and handles automatic reconnection timers.
@@ -336,6 +350,19 @@ impl PlaybackPlayer {
         self.inner.paint(painter, video_rect);
         #[cfg(not(feature = "mpv"))]
         let _ = (painter, video_rect);
+    }
+
+    /// Saves a native-resolution PNG snapshot of the current recording frame to `dest_path`.
+    pub fn take_snapshot(&self, dest_path: &Path) -> Result<(), String> {
+        #[cfg(feature = "mpv")]
+        {
+            self.inner.take_snapshot(dest_path)
+        }
+        #[cfg(not(feature = "mpv"))]
+        {
+            let _ = dest_path;
+            Err("libmpv feature disabled".to_owned())
+        }
     }
 
     pub fn shutdown(&mut self, gl: Option<&glow::Context>) {
