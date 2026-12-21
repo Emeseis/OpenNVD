@@ -1,0 +1,280 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version override (defaults to Cargo.toml version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            IS_TAG="true"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+            IS_TAG="false"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+            IS_TAG="false"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "is_tag=${IS_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release version: ${VERSION} (is_tag=${IS_TAG})"
+
+  fedora-rpm:
+    name: Fedora (.rpm)
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf -y install \
+            git gcc pkgconf-pkg-config rpm-build binutils findutils tar gzip ca-certificates \
+            mpv-devel clang-devel \
+            mesa-libGL-devel mesa-libEGL-devel wayland-devel \
+            libxkbcommon-devel libX11-devel fontconfig-devel freetype-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fedora-rpm
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Fedora RPM
+        run: bash packaging/linux/build-rpm.sh "${{ needs.prepare.outputs.version }}" target/release/opennvd dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  linux-deb-tarball:
+    name: Linux (.deb & .tar.gz)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libmpv-dev libclang-dev pkg-config \
+            libgl-dev libegl-dev libxkbcommon-dev \
+            libwayland-dev libx11-dev libfontconfig-dev libfreetype-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-release
+
+      - name: Run tests (full libmpv build)
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Debian/Ubuntu DEB
+        run: bash packaging/linux/build-deb.sh "${{ needs.prepare.outputs.version }}" target/release/opennvd dist
+
+      - name: Package Generic Linux tarball
+        run: bash packaging/linux/build-tarball.sh "${{ needs.prepare.outputs.version }}" target/release/opennvd dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb-tarball
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows (Setup .exe & Portable .zip)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-mpv-release
+
+      - name: Setup MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download libmpv-dev and generate MSVC import library
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{
+            'Accept'               = 'application/vnd.github+json'
+            'Authorization'        = "Bearer $env:GH_TOKEN"
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'OpenNVD-Release-Workflow'
+          }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate baseline mpv-dev-x86_64-*.7z asset in shinchiro/mpv-winbuild-cmake latest release"
+          }
+          Write-Host "Downloading $($asset.name)..."
+          $mpvRoot = 'C:\mpv-dev'
+          New-Item -ItemType Directory -Force -Path $mpvRoot | Out-Null
+          $archivePath = Join-Path $mpvRoot $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath
+          & 7z x $archivePath "-o$mpvRoot" -y | Out-Null
+
+          $dll = Get-ChildItem -Path $mpvRoot -Recurse -Filter '*mpv-2.dll' | Select-Object -First 1
+          $def = Get-ChildItem -Path $mpvRoot -Recurse -Filter 'mpv.def' | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside $($asset.name)" }
+          if (-not $def) { throw "mpv.def not found inside $($asset.name)" }
+
+          $dllOut = Join-Path $mpvRoot 'libmpv-2.dll'
+          if ($dll.FullName -ne $dllOut) {
+            Copy-Item $dll.FullName $dllOut -Force
+          }
+
+          $libOut = Join-Path $mpvRoot 'mpv.lib'
+          & lib.exe /nologo "/def:$($def.FullName)" '/name:libmpv-2.dll' "/out:$libOut" /machine:x64
+          if ($LASTEXITCODE -ne 0) { throw "lib.exe failed to generate mpv.lib" }
+
+          "MPV_LIB_DIR=$mpvRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $mpvRoot | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Prepared $libOut linking against libmpv-2.dll"
+
+      - name: Run tests (full libmpv build)
+        shell: pwsh
+        env:
+          RUSTFLAGS: -L native=${{ env.MPV_LIB_DIR }}
+        run: cargo test
+
+      - name: Build release binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: -L native=${{ env.MPV_LIB_DIR }}
+        run: cargo build --release
+
+      - name: Package Windows Portable ZIP and Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ needs.prepare.outputs.version }}'
+          $stageDir = Join-Path $PWD 'dist\windows-stage'
+          $distDir = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item 'target\release\opennvd.exe' $stageDir -Force
+          Copy-Item (Join-Path $env:MPV_LIB_DIR 'libmpv-2.dll') (Join-Path $stageDir 'libmpv-2.dll') -Force
+          Copy-Item 'LICENSE' $stageDir -Force
+          Copy-Item 'README.md' $stageDir -Force
+
+          $zipPath = Join-Path $distDir "opennvd-$version-windows-x86_64-portable.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+          Write-Host "Built portable ZIP: $zipPath"
+
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found"
+          }
+          & $iscc "/DMyAppVersion=$version" "/DMyStageDir=$stageDir" "/DMyOutputDir=$distDir" 'packaging\windows\opennvd.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish Release
+    needs: [prepare, fedora-rpm, linux-deb-tarball, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-assets/*
+
+      - name: Create GitHub Release
+        if: needs.prepare.outputs.is_tag == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ### Downloads
+
+            - **Fedora (`x86_64`):** `opennvd-${{ needs.prepare.outputs.version }}-1.fedora.x86_64.rpm`
+              ```bash
+              sudo dnf install ./opennvd-${{ needs.prepare.outputs.version }}-1.fedora.x86_64.rpm
+              ```
+            - **Ubuntu / Debian / Mint (`amd64`):** `opennvd_${{ needs.prepare.outputs.version }}_amd64.deb`
+              ```bash
+              sudo apt install ./opennvd_${{ needs.prepare.outputs.version }}_amd64.deb
+              ```
+            - **Other Linux distros (`x86_64`):** `opennvd-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz`
+              Extract and run `./install.sh` (requires `libmpv` installed on your distro).
+            - **Windows (`x86_64`):**
+              - **Installer:** `OpenNVD-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe`
+              - **Portable:** `opennvd-${{ needs.prepare.outputs.version }}-windows-x86_64-portable.zip` *(extract and run `opennvd.exe`)*
+              > **Note:** Windows builds are currently unsigned; if Windows SmartScreen displays a warning on first launch, click **More info → Run anyway** (you can verify integrity against `SHA256SUMS.txt`).

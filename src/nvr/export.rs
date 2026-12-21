@@ -195,12 +195,21 @@ pub fn export_recording_clip(
 }
 
 fn try_remux_dav_to_mp4(src_dav: &Path, dst_mp4: &Path) -> bool {
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i"])
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-i"])
         .arg(src_dav)
         .args(["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"])
-        .arg(dst_mp4)
-        .status();
+        .arg(dst_mp4);
+
+    // Prevent a console window from briefly flashing on Windows GUI builds.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let status = cmd.status();
 
     match status {
         Ok(exit) if exit.success() => fs::metadata(dst_mp4).is_ok_and(|m| m.len() > 0),

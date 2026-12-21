@@ -1,6 +1,6 @@
 [package]
 name = "opennvd"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Native open-source desktop client for Intelbras NVD series network video recorders"
 license = "MIT"
