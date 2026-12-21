@@ -167,17 +167,46 @@ jobs:
           & 7z x $archivePath "-o$mpvRoot" -y | Out-Null
 
           $dll = Get-ChildItem -Path $mpvRoot -Recurse -Filter '*mpv-2.dll' | Select-Object -First 1
-          $def = Get-ChildItem -Path $mpvRoot -Recurse -Filter 'mpv.def' | Select-Object -First 1
           if (-not $dll) { throw "libmpv-2.dll not found inside $($asset.name)" }
-          if (-not $def) { throw "mpv.def not found inside $($asset.name)" }
 
           $dllOut = Join-Path $mpvRoot 'libmpv-2.dll'
           if ($dll.FullName -ne $dllOut) {
             Copy-Item $dll.FullName $dllOut -Force
           }
 
+          $def = Get-ChildItem -Path $mpvRoot -Recurse -Filter '*mpv*.def' | Select-Object -First 1
+          if ($def) {
+            $defPath = $def.FullName
+            Write-Host "Using existing .def file: $defPath"
+          } else {
+            Write-Host "No .def file in archive; generating mpv.def from $dllOut via dumpbin..."
+            $exports = & dumpbin.exe /nologo /exports $dllOut
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin.exe failed on $dllOut" }
+            $inExports = $false
+            $symbols = New-Object System.Collections.Generic.List[string]
+            foreach ($line in $exports) {
+              if ($line -match '^\s*ordinal\s+hint\s+RVA\s+name') {
+                $inExports = $true
+                continue
+              }
+              if ($inExports) {
+                if ($line -match '^\s*Summary\s*$') { break }
+                if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z0-9_@?$]+)') {
+                  $symbols.Add($Matches[1])
+                }
+              }
+            }
+            if ($symbols.Count -lt 20) {
+              throw "Expected at least 20 exported symbols from $dllOut, found $($symbols.Count)"
+            }
+            $defPath = Join-Path $mpvRoot 'mpv.def'
+            $defLines = @('LIBRARY libmpv-2.dll', 'EXPORTS') + $symbols
+            [System.IO.File]::WriteAllLines($defPath, $defLines, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Generated $defPath with $($symbols.Count) exported symbols"
+          }
+
           $libOut = Join-Path $mpvRoot 'mpv.lib'
-          & lib.exe /nologo "/def:$($def.FullName)" '/name:libmpv-2.dll' "/out:$libOut" /machine:x64
+          & lib.exe /nologo "/def:$defPath" '/name:libmpv-2.dll' "/out:$libOut" /machine:x64
           if ($LASTEXITCODE -ne 0) { throw "lib.exe failed to generate mpv.lib" }
 
           "MPV_LIB_DIR=$mpvRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
