@@ -1226,7 +1226,8 @@ impl OpenNvdApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 egui::Grid::new("new_preset_grid")
                     .num_columns(2)
@@ -1385,7 +1386,8 @@ impl OpenNvdApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 egui::Grid::new("edit_preset_grid")
                     .num_columns(2)
@@ -1485,7 +1487,10 @@ impl OpenNvdApp {
 
         egui::Window::new("NVR Connection Settings")
             .open(&mut open)
+            .collapsible(false)
             .resizable(false)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 egui::Grid::new("nvr_settings_grid")
                     .num_columns(2)
