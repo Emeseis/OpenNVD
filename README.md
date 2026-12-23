@@ -1,8 +1,20 @@
+<div align="center">
+
+<img src="assets/opennvd.png" alt="OpenNVD Logo" width="120" />
+
 # OpenNVD
 
-Native, lightweight, open-source desktop client focused on **Intelbras NVD** network video recorders (developed and tested against the **NVD 1404 P** on LAN).
+**A native, lightweight desktop client for Intelbras NVD recorders in Rust.**
 
-Built in **Rust** with **`egui` (`eframe` / `glow`)** and **`libmpv`**, designed from day one to run cleanly across **Linux** and **Windows** with zero desktop-environment lock-in and no proprietary cloud/P2P dependency.
+Hardware-accelerated multi-camera RTSP live view, Picture-in-Picture, interactive 24-hour HDD playback, and lossless MP4 clip export — powered by **`egui` (`eframe` / `glow`)** and **`libmpv`** (tested against the **NVD 1404 P** on LAN), with zero Electron, zero cloud/P2P dependency, and clean **Linux** & **Windows** support.
+
+[![CI](https://github.com/Emeseis/OpenNVD/actions/workflows/ci.yml/badge.svg)](https://github.com/Emeseis/OpenNVD/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Emeseis/OpenNVD?label=release&color=2ea043)](https://github.com/Emeseis/OpenNVD/releases)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-0078D4)
+![Rust](https://img.shields.io/badge/rust-1.95%2B-F74C00)
+[![License: MIT](https://img.shields.io/badge/license-MIT-555555)](LICENSE)
+
+</div>
 
 ## Download & Installation
 

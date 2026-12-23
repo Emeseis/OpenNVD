@@ -53,6 +53,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.2" date="2026-12-23">
+      <description>
+        <p>Added single-camera Picture-in-Picture mode with KDE Plasma Wayland overlay support, aspect-locked resizing, Ctrl+Scroll scaling, and background power-saving standby.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-21">
       <description>
         <p>Minimalist circular app icon and automated cross-platform release packages.</p>
