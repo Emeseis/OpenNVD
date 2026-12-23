@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub nvr: NvrConfig,
     pub active_preset_index: usize,
     pub presets: Vec<Preset>,
+    /// Last Picture-in-Picture window inner size `[width, height]` in logical points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pip_size: Option<[f32; 2]>,
 }
 
 impl Default for AppConfig {
@@ -61,14 +64,21 @@ impl Default for AppConfig {
             nvr: NvrConfig::default(),
             active_preset_index: 0,
             presets: Preset::defaults(),
+            pip_size: None,
         }
     }
 }
 
 impl AppConfig {
     /// Returns the OS-appropriate config file path (`~/.config/opennvd/config.toml` on Linux,
-    /// `%APPDATA%\opennvd\config.toml` on Windows).
+    /// `%APPDATA%\opennvd\config.toml` on Windows), or `$OPENNVD_CONFIG_DIR/config.toml`
+    /// when `OPENNVD_CONFIG_DIR` is set (useful for running isolated dev builds).
     pub fn config_path() -> Result<PathBuf, ConfigError> {
+        if let Some(override_dir) = std::env::var_os("OPENNVD_CONFIG_DIR")
+            && !override_dir.is_empty()
+        {
+            return Ok(PathBuf::from(override_dir).join("config.toml"));
+        }
         let dirs = ProjectDirs::from("org", "opennvd", "opennvd").ok_or(ConfigError::NoConfigDir)?;
         Ok(dirs.config_dir().join("config.toml"))
     }
@@ -120,5 +130,18 @@ mod tests {
         let encoded = toml::to_string_pretty(&cfg).expect("serialize");
         let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
         assert_eq!(cfg, decoded);
+    }
+
+    #[test]
+    fn config_with_pip_size_roundtrips_and_omits_when_none() {
+        let mut cfg = AppConfig::default();
+        let encoded_none = toml::to_string_pretty(&cfg).expect("serialize none");
+        assert!(!encoded_none.contains("pip_size"));
+
+        cfg.pip_size = Some([480.0, 270.0]);
+        let encoded_some = toml::to_string_pretty(&cfg).expect("serialize some");
+        assert!(encoded_some.contains("pip_size"));
+        let decoded: AppConfig = toml::from_str(&encoded_some).expect("deserialize some");
+        assert_eq!(decoded.pip_size, Some([480.0, 270.0]));
     }
 }

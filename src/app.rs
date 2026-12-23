@@ -1,9 +1,10 @@
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, RichText, Stroke, StrokeKind,
+    self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, ResizeDirection, RichText,
+    Stroke, StrokeKind, ViewportCommand, WindowLevel,
 };
 use eframe::glow;
 use tracing::{error, info};
@@ -17,7 +18,29 @@ use crate::player::{self, PlaybackPlayer, PlaybackStatus, PlayerManager, StreamR
 use crate::ui::layout::{
     DividerAxis, LayoutDivider, SplitRatios, clamp_split_ratio, compute_layout, fit_aspect_ratio,
 };
+use crate::ui::pip_kde::{
+    MAIN_WINDOW_TITLE, apply_kwin_pip_position_and_reconfigure_async, install_kwin_pip_rules,
+    is_kde_wayland, is_kwin_rule_installed, pip_window_title, remove_kwin_pip_rules,
+    trigger_kwin_reconfigure_async,
+};
 use crate::ui::playback::RecordingsState;
+
+const NORMAL_MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(800.0, 480.0);
+const DEFAULT_NORMAL_WINDOW_SIZE: egui::Vec2 = egui::vec2(1280.0, 720.0);
+const PIP_MIN_WIDTH: f32 = 240.0;
+const PIP_MIN_HEIGHT: f32 = 135.0;
+const PIP_MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(PIP_MIN_WIDTH, PIP_MIN_HEIGHT);
+const DEFAULT_PIP_PHYSICAL_WIDTH: f32 = 640.0;
+const MAX_PIP_WIDTH: f32 = 1280.0;
+const PIP_CORNER_MARGIN: f32 = 16.0;
+const PIP_RESIZE_MARGIN: f32 = 8.0;
+const PIP_SIZE_SETTLE_TIMEOUT: Duration = Duration::from_millis(1200);
+const PIP_RESTORE_SETTLE_MIN: Duration = Duration::from_millis(260);
+const PIP_RESTORE_SETTLE_TIMEOUT: Duration = Duration::from_millis(900);
+const PIP_SNAP_DEBOUNCE: Duration = Duration::from_millis(80);
+const PIP_COMPOSITOR_RESIZE_IDLE: Duration = Duration::from_millis(300);
+const PIP_TOAST_DURATION: Duration = Duration::from_secs(4);
+const BACKGROUND_DISCONNECT_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -39,8 +62,50 @@ enum SlotContextAction {
     SetStream(StreamProfile),
     SetChannel(u8),
     ToggleMaximize,
+    EnterPip,
     Snapshot(u8),
     Reconnect,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PipActiveResize {
+    direction: ResizeDirection,
+    aspect: f32,
+    start_size: egui::Vec2,
+    start_pointer: egui::Pos2,
+    start_outer_pos: Option<egui::Pos2>,
+}
+
+struct PendingWindowRestore {
+    inner_size: egui::Vec2,
+    outer_pos: Option<egui::Pos2>,
+    maximized: bool,
+    fullscreen: bool,
+    started_at: Instant,
+}
+
+struct PipState {
+    slot_idx: usize,
+    slot: SlotAssignment,
+    prev_inner_size: egui::Vec2,
+    prev_outer_pos: Option<egui::Pos2>,
+    prev_maximized: bool,
+    prev_fullscreen: bool,
+    prev_sidebar_visible: bool,
+    prev_maximized_slot: Option<usize>,
+    always_on_top: bool,
+    borderless: bool,
+    target_size: egui::Vec2,
+    initial_pos: Option<egui::Pos2>,
+    entered_at: Instant,
+    size_settled: bool,
+    kwin_positioned: bool,
+    user_resized: bool,
+    last_size: egui::Vec2,
+    active_resize: Option<PipActiveResize>,
+    compositor_resize_dir: Option<(ResizeDirection, Instant)>,
+    pending_aspect_snap: Option<(egui::Vec2, Instant)>,
+    toast: Option<(String, Instant)>,
 }
 
 enum PresetContextAction {
@@ -89,6 +154,13 @@ pub struct OpenNvdApp {
     edit_preset_dialog: Option<EditPresetDialog>,
     deleted_preset_undo: Option<DeletedPresetUndo>,
     maximized_slot: Option<usize>,
+    pip: Option<PipState>,
+    last_normal_window_size: egui::Vec2,
+    pending_window_restore: Option<PendingWindowRestore>,
+    is_kde_wayland: bool,
+    kde_pip_rule_installed: bool,
+    window_hidden_since: Option<Instant>,
+    background_streams_paused: bool,
     player: PlayerManager,
     playback_player: PlaybackPlayer,
     recordings: RecordingsState,
@@ -116,6 +188,12 @@ impl OpenNvdApp {
         let player = PlayerManager::new(cc.egui_ctx.clone(), cc.get_proc_address.clone());
         let playback_player = PlaybackPlayer::new(cc.egui_ctx.clone(), cc.get_proc_address.clone());
         let saved_config = config.clone();
+        let kde_wayland = is_kde_wayland();
+        let kde_rule = if kde_wayland {
+            is_kwin_rule_installed()
+        } else {
+            false
+        };
 
         let mut app = Self {
             config,
@@ -131,6 +209,13 @@ impl OpenNvdApp {
             edit_preset_dialog: None,
             deleted_preset_undo: None,
             maximized_slot: None,
+            pip: None,
+            last_normal_window_size: DEFAULT_NORMAL_WINDOW_SIZE,
+            pending_window_restore: None,
+            is_kde_wayland: kde_wayland,
+            kde_pip_rule_installed: kde_rule,
+            window_hidden_since: None,
+            background_streams_paused: false,
             player,
             playback_player,
             recordings: RecordingsState::new(),
@@ -146,7 +231,346 @@ impl OpenNvdApp {
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
         self.is_fullscreen = fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    fn default_pip_size(ctx: &egui::Context, aspect: Option<f32>) -> egui::Vec2 {
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let logical_w = (DEFAULT_PIP_PHYSICAL_WIDTH / ppp).clamp(PIP_MIN_WIDTH, MAX_PIP_WIDTH);
+        let r = aspect.unwrap_or(16.0 / 9.0);
+        compute_aspect_locked_size(logical_w, r, PIP_MIN_WIDTH, MAX_PIP_WIDTH)
+    }
+
+    fn initial_pip_size(&self, ctx: &egui::Context, aspect: Option<f32>) -> egui::Vec2 {
+        if let Some([w, h]) = self.config.pip_size
+            && w.is_finite()
+            && h.is_finite()
+            && w >= PIP_MIN_WIDTH
+            && h >= PIP_MIN_HEIGHT
+            && w <= MAX_PIP_WIDTH
+            && h <= MAX_PIP_WIDTH
+        {
+            return match aspect {
+                Some(r) => compute_aspect_locked_size(w, r, PIP_MIN_WIDTH, MAX_PIP_WIDTH),
+                None => egui::vec2(w.round(), h.round()),
+            };
+        }
+        Self::default_pip_size(ctx, aspect)
+    }
+
+    fn compute_bottom_left_pos(ctx: &egui::Context, pip_size: egui::Vec2) -> Option<egui::Pos2> {
+        let monitor = ctx.input(|i| i.viewport().monitor_size)?;
+        if monitor.x < 100.0 || monitor.y < 100.0 {
+            return None;
+        }
+        let x = PIP_CORNER_MARGIN;
+        let y = (monitor.y - pip_size.y - PIP_CORNER_MARGIN).max(PIP_CORNER_MARGIN);
+        Some(egui::pos2(x.round(), y.round()))
+    }
+
+    fn persist_pip_size(&mut self, size: egui::Vec2) {
+        if size.x > MAX_PIP_WIDTH || size.y > MAX_PIP_WIDTH {
+            return;
+        }
+        let clamped = [
+            size.x.clamp(PIP_MIN_WIDTH, MAX_PIP_WIDTH).round(),
+            size.y.clamp(PIP_MIN_HEIGHT, MAX_PIP_WIDTH).round(),
+        ];
+        if let Some([prev_w, prev_h]) = self.saved_config.pip_size
+            && (prev_w - clamped[0]).abs() < 4.0
+            && (prev_h - clamped[1]).abs() < 4.0
+        {
+            return;
+        }
+        self.config.pip_size = Some(clamped);
+        self.saved_config.pip_size = Some(clamped);
+        if let Err(err) = self.saved_config.save() {
+            error!(%err, "Failed to persist PiP window size");
+        }
+    }
+
+    fn clear_saved_pip_size(&mut self) {
+        if self.config.pip_size.is_none() && self.saved_config.pip_size.is_none() {
+            return;
+        }
+        self.config.pip_size = None;
+        self.saved_config.pip_size = None;
+        if let Err(err) = self.saved_config.save() {
+            error!(%err, "Failed to clear saved PiP window size");
+        }
+    }
+
+    fn set_pip_toast(&mut self, msg: impl Into<String>) {
+        if let Some(pip) = self.pip.as_mut() {
+            pip.toast = Some((msg.into(), Instant::now()));
+        }
+    }
+
+    fn update_pip_title(&self, ctx: &egui::Context) {
+        if let Some(pip) = &self.pip {
+            let label = self.channel_label(pip.slot.channel);
+            ctx.send_viewport_cmd(ViewportCommand::Title(pip_window_title(&label)));
+        }
+    }
+
+    fn enter_pip(&mut self, ctx: &egui::Context, requested_slot_idx: usize) {
+        if self.pip.is_some() || self.view_mode != ViewMode::Live {
+            return;
+        }
+        let Some(preset) = self.config.active_preset() else {
+            return;
+        };
+        let slot_idx = if requested_slot_idx < preset.slots.len() {
+            requested_slot_idx
+        } else {
+            0
+        };
+        let Some(slot) = preset.slots.get(slot_idx).cloned() else {
+            return;
+        };
+
+        let (prev_outer_pos, prev_maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.outer_rect.map(|r| r.min),
+                vp.maximized.unwrap_or(false),
+            )
+        });
+        let prev_fullscreen = self.is_fullscreen;
+        let content_size = ctx.content_rect().size();
+        let prev_inner_size = if !prev_maximized
+            && !prev_fullscreen
+            && content_size.x >= NORMAL_MIN_WINDOW_SIZE.x - 1.0
+            && content_size.y >= NORMAL_MIN_WINDOW_SIZE.y - 1.0
+        {
+            content_size
+        } else {
+            self.last_normal_window_size
+        };
+        let source_aspect = self.player.slot_snapshot(slot_idx).source_aspect;
+        let locked_aspect = pip_locked_aspect(slot.aspect_ratio, source_aspect);
+        let pip_size = self.initial_pip_size(ctx, locked_aspect);
+        let initial_pos = Self::compute_bottom_left_pos(ctx, pip_size);
+
+        if prev_fullscreen {
+            self.set_fullscreen(ctx, false);
+        }
+        if prev_maximized {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
+
+        let label = self.channel_label(slot.channel);
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(PIP_MIN_WINDOW_SIZE));
+        if !prev_maximized && !prev_fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(pip_size));
+            if let Some(pos) = initial_pos {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(ViewportCommand::Title(pip_window_title(&label)));
+
+        self.show_settings = false;
+        self.new_preset_dialog = None;
+        self.edit_preset_dialog = None;
+        self.pending_window_restore = None;
+
+        self.pip = Some(PipState {
+            slot_idx,
+            slot,
+            prev_inner_size,
+            prev_outer_pos,
+            prev_maximized,
+            prev_fullscreen,
+            prev_sidebar_visible: self.sidebar_visible,
+            prev_maximized_slot: self.maximized_slot,
+            always_on_top: true,
+            borderless: true,
+            target_size: pip_size,
+            initial_pos,
+            entered_at: Instant::now(),
+            size_settled: false,
+            kwin_positioned: false,
+            user_resized: false,
+            last_size: pip_size,
+            active_resize: None,
+            compositor_resize_dir: None,
+            pending_aspect_snap: None,
+            toast: None,
+        });
+
+        info!(
+            slot_idx,
+            width = pip_size.x,
+            height = pip_size.y,
+            "Entered Picture-in-Picture mode"
+        );
+    }
+
+    fn exit_pip(&mut self, ctx: &egui::Context) {
+        let Some(pip) = self.pip.take() else {
+            return;
+        };
+
+        if pip.size_settled && pip.user_resized {
+            self.persist_pip_size(pip.last_size);
+        }
+        self.sidebar_visible = pip.prev_sidebar_visible;
+        self.maximized_slot = pip.prev_maximized_slot;
+
+        ctx.send_viewport_cmd(ViewportCommand::Title(MAIN_WINDOW_TITLE.to_owned()));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(NORMAL_MIN_WINDOW_SIZE));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(pip.prev_inner_size));
+        if let Some(pos) = pip.prev_outer_pos {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
+        if !self.is_kde_wayland {
+            if pip.prev_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            if pip.prev_fullscreen {
+                self.set_fullscreen(ctx, true);
+            }
+        }
+        if self.is_kde_wayland && self.kde_pip_rule_installed {
+            trigger_kwin_reconfigure_async();
+        }
+
+        // Enforce restoration across frames until KWin/Wayland finishes re-applying normal
+        // decorations & rules (which otherwise override a single-frame `InnerSize` back to 800×480).
+        self.pending_window_restore = Some(PendingWindowRestore {
+            inner_size: pip.prev_inner_size,
+            outer_pos: pip.prev_outer_pos,
+            maximized: pip.prev_maximized,
+            fullscreen: pip.prev_fullscreen,
+            started_at: Instant::now(),
+        });
+
+        self.status_message = "Exited Picture-in-Picture".to_owned();
+        info!(
+            width = pip.prev_inner_size.x,
+            height = pip.prev_inner_size.y,
+            maximized = pip.prev_maximized,
+            fullscreen = pip.prev_fullscreen,
+            "Exited Picture-in-Picture mode"
+        );
+    }
+
+    fn poll_pending_window_restore(&mut self, ctx: &egui::Context) {
+        let Some(restore) = self.pending_window_restore.as_ref() else {
+            return;
+        };
+        let elapsed = restore.started_at.elapsed();
+        let target_size = restore.inner_size;
+        let target_pos = restore.outer_pos;
+        let target_max = restore.maximized;
+        let target_fs = restore.fullscreen;
+
+        let (vp_maximized, vp_fullscreen) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(false),
+                vp.fullscreen.unwrap_or(self.is_fullscreen),
+            )
+        });
+        let cur_size = ctx.content_rect().size();
+
+        let kde_wait_done = !self.is_kde_wayland
+            || !self.kde_pip_rule_installed
+            || elapsed >= Duration::from_millis(140);
+
+        let matched = if target_fs {
+            vp_fullscreen
+        } else if target_max {
+            vp_maximized
+        } else {
+            (cur_size.x - target_size.x).abs() <= 16.0
+                && (cur_size.y - target_size.y).abs() <= 16.0
+        };
+
+        if elapsed >= PIP_RESTORE_SETTLE_TIMEOUT
+            || (matched && elapsed >= PIP_RESTORE_SETTLE_MIN)
+        {
+            self.pending_window_restore = None;
+            return;
+        }
+
+        if kde_wait_done && !matched {
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(NORMAL_MIN_WINDOW_SIZE));
+            if target_fs {
+                self.set_fullscreen(ctx, true);
+            } else if target_max {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
+                if let Some(pos) = target_pos {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+
+    fn install_kde_pip_rule(&mut self) {
+        match install_kwin_pip_rules() {
+            Ok(()) => {
+                self.kde_pip_rule_installed = true;
+                let msg = "KDE Plasma KWin rule active (Overlay above fullscreen)".to_owned();
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+                info!("Installed KDE Plasma KWin PiP overlay rules");
+            }
+            Err(err) => {
+                error!(%err, "Failed to install KDE Plasma KWin PiP rules");
+                let msg = format!("KDE rule failed: {err}");
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+            }
+        }
+    }
+
+    fn remove_kde_pip_rule(&mut self) {
+        match remove_kwin_pip_rules() {
+            Ok(()) => {
+                self.kde_pip_rule_installed = false;
+                let msg = "Removed KDE Plasma PiP rule".to_owned();
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+                info!("Removed KDE Plasma KWin PiP rules");
+            }
+            Err(err) => {
+                error!(%err, "Failed to remove KDE Plasma KWin PiP rules");
+                let msg = format!("Remove KDE rule failed: {err}");
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+            }
+        }
+    }
+
+    fn take_live_snapshot(&mut self, slot_idx: usize, channel: u8) {
+        match prepare_snapshot_path(channel, "live")
+            .and_then(|path| self.player.take_snapshot(slot_idx, &path).map(|()| path))
+        {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("snapshot.png");
+                info!(path = %path.display(), "Saved live camera snapshot");
+                let msg = format!("Snapshot saved: {name}");
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+            }
+            Err(err) => {
+                error!(%err, "Live snapshot failed");
+                let msg = format!("Snapshot failed: {err}");
+                self.status_message = msg.clone();
+                self.set_pip_toast(msg);
+            }
+        }
     }
 
     fn channel_label(&self, channel: u8) -> String {
@@ -413,6 +837,23 @@ impl OpenNvdApp {
             return;
         }
 
+        // In Picture-in-Picture mode, keep only the single PiP slot running and pause all others
+        // to save CPU, GPU, and network bandwidth while working in other apps.
+        if let Some(pip) = &self.pip {
+            let mut requests = vec![None; pip.slot_idx + 1];
+            requests[pip.slot_idx] =
+                build_live_rtsp_url(&self.config.nvr, pip.slot.channel, pip.slot.stream, true)
+                    .ok()
+                    .map(|url| StreamRequest {
+                        channel: pip.slot.channel,
+                        stream: pip.slot.stream,
+                        url: url.into(),
+                    });
+            self.player.sync_slots(&requests);
+            self.player.set_slot_standby(pip.slot_idx, false);
+            return;
+        }
+
         let Some(preset) = self.config.active_preset() else {
             self.player.sync_slots(&[]);
             return;
@@ -435,6 +876,14 @@ impl OpenNvdApp {
         }
 
         self.player.sync_slots(&requests);
+
+        if let Some(max_idx) = self.maximized_slot {
+            for slot_idx in 0..slot_count {
+                self.player.set_slot_standby(slot_idx, slot_idx != max_idx);
+            }
+        } else {
+            self.player.set_all_standby(false);
+        }
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -494,6 +943,17 @@ impl OpenNvdApp {
                         .clicked()
                     {
                         self.set_fullscreen(ui.ctx(), !self.is_fullscreen);
+                    }
+                    if self.view_mode == ViewMode::Live
+                        && ui
+                            .button("PiP")
+                            .on_hover_text(
+                                "Picture-in-Picture mode for 1 camera — pauses other slots (P)",
+                            )
+                            .clicked()
+                    {
+                        let target = self.maximized_slot.unwrap_or(0);
+                        self.enter_pip(ui.ctx(), target);
                     }
                     if ui.button("NVR Settings").clicked() {
                         self.show_settings = true;
@@ -780,7 +1240,12 @@ impl OpenNvdApp {
             });
     }
 
-    fn apply_slot_context_action(&mut self, slot_idx: usize, action: SlotContextAction) {
+    fn apply_slot_context_action(
+        &mut self,
+        ctx: &egui::Context,
+        slot_idx: usize,
+        action: SlotContextAction,
+    ) {
         match action {
             SlotContextAction::SetAspect(aspect) => {
                 if let Some(preset) = self.config.active_preset_mut()
@@ -810,23 +1275,11 @@ impl OpenNvdApp {
                     Some(slot_idx)
                 };
             }
+            SlotContextAction::EnterPip => {
+                self.enter_pip(ctx, slot_idx);
+            }
             SlotContextAction::Snapshot(channel) => {
-                match prepare_snapshot_path(channel, "live")
-                    .and_then(|path| self.player.take_snapshot(slot_idx, &path).map(|()| path))
-                {
-                    Ok(path) => {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("snapshot.png");
-                        info!(path = %path.display(), "Saved live camera snapshot");
-                        self.status_message = format!("Snapshot saved: {name}");
-                    }
-                    Err(err) => {
-                        error!(%err, "Live snapshot failed");
-                        self.status_message = format!("Snapshot failed: {err}");
-                    }
-                }
+                self.take_live_snapshot(slot_idx, channel);
             }
             SlotContextAction::Reconnect => {
                 self.player.reconnect_slot(slot_idx);
@@ -905,6 +1358,10 @@ impl OpenNvdApp {
             };
             if ui.button(max_label).clicked() {
                 context_action = Some(SlotContextAction::ToggleMaximize);
+                ui.close();
+            }
+            if ui.button("Picture-in-Picture").clicked() {
+                context_action = Some(SlotContextAction::EnterPip);
                 ui.close();
             }
             if ui
@@ -1024,7 +1481,7 @@ impl OpenNvdApp {
             self.maximized_slot = if is_maximized { None } else { Some(slot_idx) };
         }
         if let Some(action) = context_action {
-            self.apply_slot_context_action(slot_idx, action);
+            self.apply_slot_context_action(ui.ctx(), slot_idx, action);
         }
 
         // Compact translucent badge in top-left corner (drawn above the OpenGL video)
@@ -1539,6 +1996,44 @@ impl OpenNvdApp {
                         trigger_save = true;
                     }
                 });
+
+                if self.is_kde_wayland {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("KDE Plasma Wayland · PiP Above Fullscreen").strong());
+                    ui.label(
+                        RichText::new(
+                            "Wayland blocks apps from self-pinning above fullscreen windows \
+                             (such as Remmina). Install a KWin Window Rule to automatically keep \
+                             OpenNVD PiP in the Overlay layer.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if self.kde_pip_rule_installed {
+                            ui.label(
+                                RichText::new("✓ KWin Overlay rule active")
+                                    .color(Color32::from_rgb(92, 212, 132)),
+                            );
+                            if ui.button("Re-apply").clicked() {
+                                self.install_kde_pip_rule();
+                            }
+                            if ui.button("Remove Rule").clicked() {
+                                self.remove_kde_pip_rule();
+                            }
+                        } else if ui
+                            .button("Install KDE PiP Always-on-Top Rule")
+                            .on_hover_text(
+                                "Writes OpenNVD PiP rules to ~/.config/kwinrulesrc and reloads KWin",
+                            )
+                            .clicked()
+                        {
+                            self.install_kde_pip_rule();
+                        }
+                    });
+                }
             });
 
         self.show_settings = open;
@@ -1553,24 +2048,1059 @@ impl OpenNvdApp {
             self.player.reconnect_all();
         }
     }
+    fn draw_pip_view(&mut self, ui: &mut egui::Ui) {
+        let Some(pip_snapshot) = self.pip.as_ref().map(|p| {
+            (
+                p.slot_idx,
+                p.slot.clone(),
+                p.always_on_top,
+                p.borderless,
+                p.target_size,
+                p.initial_pos,
+                p.entered_at,
+                p.size_settled,
+                p.kwin_positioned,
+                p.active_resize,
+                p.compositor_resize_dir,
+                p.pending_aspect_snap,
+                p.toast
+                    .as_ref()
+                    .filter(|(_, ts)| ts.elapsed() < PIP_TOAST_DURATION)
+                    .map(|(msg, _)| msg.clone()),
+            )
+        }) else {
+            return;
+        };
+        let (
+            slot_idx,
+            slot,
+            always_on_top,
+            borderless,
+            target_size,
+            initial_pos,
+            entered_at,
+            size_settled,
+            kwin_positioned,
+            mut active_resize,
+            compositor_resize_dir,
+            pending_aspect_snap,
+            active_toast,
+        ) = pip_snapshot;
+
+        let mut exit_requested = false;
+        let mut new_channel: Option<u8> = None;
+        let mut new_stream: Option<StreamProfile> = None;
+        let mut new_aspect: Option<AspectRatioMode> = None;
+        let mut reset_default_size = false;
+        let mut toggle_always_on_top = false;
+        let mut toggle_borderless = false;
+        let mut take_snapshot = false;
+        let mut trigger_reconnect = false;
+        let mut trigger_install_kde_rule = false;
+        let mut trigger_remove_kde_rule = false;
+
+        let max_channels = self.config.nvr.max_channels.max(1);
+        let channel_titles: Vec<(u8, String)> = (1..=max_channels)
+            .map(|ch| (ch, self.channel_label(ch)))
+            .collect();
+        let active_label = self.channel_label(slot.channel);
+        let snapshot = self.player.slot_snapshot(slot_idx);
+        let is_failed = matches!(snapshot.status, PlaybackStatus::Failed(_));
+        let locked_aspect = pip_locked_aspect(slot.aspect_ratio, snapshot.source_aspect);
+
+        let (vp_maximized, vp_outer_pos, vp_monitor_size) = ui.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(false),
+                vp.outer_rect.map(|r| r.min),
+                vp.monitor_size,
+            )
+        });
+        let max_pip_w = vp_monitor_size
+            .map(|m| (m.x * 0.85).clamp(PIP_MIN_WIDTH, MAX_PIP_WIDTH))
+            .unwrap_or(MAX_PIP_WIDTH);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let available = ui.available_rect_before_wrap();
+                let current_size = available.size();
+
+                // Wayland compositors (e.g. KWin) process `Maximized(false)` asynchronously and
+                // drop `InnerSize` requests while the window is still in the maximized state.
+                // Wait for unmaximize, then enforce the target PiP size until it takes effect.
+                if !size_settled {
+                    let close_to_target = (current_size.x - target_size.x).abs() <= 12.0
+                        && (current_size.y - target_size.y).abs() <= 12.0;
+                    if close_to_target || entered_at.elapsed() >= PIP_SIZE_SETTLE_TIMEOUT {
+                        if let Some(pip) = self.pip.as_mut() {
+                            pip.size_settled = true;
+                            if close_to_target {
+                                pip.last_size = current_size;
+                            }
+                        }
+                        if self.is_kde_wayland && self.kde_pip_rule_installed && !kwin_positioned {
+                            if let Some(pip) = self.pip.as_mut() {
+                                pip.kwin_positioned = true;
+                            }
+                            if let Some(pos) = initial_pos
+                                .or_else(|| Self::compute_bottom_left_pos(ui.ctx(), target_size))
+                            {
+                                apply_kwin_pip_position_and_reconfigure_async(
+                                    pos.x.round() as i32,
+                                    pos.y.round() as i32,
+                                );
+                            } else {
+                                trigger_kwin_reconfigure_async();
+                            }
+                        }
+                    } else if vp_maximized {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(false));
+                        ui.ctx()
+                            .send_viewport_cmd(ViewportCommand::MinInnerSize(PIP_MIN_WINDOW_SIZE));
+                        ui.ctx().request_repaint();
+                    } else {
+                        ui.ctx()
+                            .send_viewport_cmd(ViewportCommand::MinInnerSize(PIP_MIN_WINDOW_SIZE));
+                        ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(target_size));
+                        if let Some(pos) = initial_pos {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                } else {
+                    // Handle ongoing live aspect-locked custom resize drag.
+                    if let Some(resize) = active_resize {
+                        if ui.input(|i| i.pointer.primary_down()) {
+                            ui.ctx().set_cursor_icon(resize_cursor_icon(resize.direction));
+                            if let Some(local_ptr) = ui.input(|i| i.pointer.latest_pos()) {
+                                let (new_size, new_pos) = compute_live_pip_resize(
+                                    resize.direction,
+                                    local_ptr,
+                                    resize.start_pointer,
+                                    vp_outer_pos,
+                                    resize.start_outer_pos,
+                                    resize.start_size,
+                                    resize.aspect,
+                                    PIP_MIN_WIDTH,
+                                    max_pip_w,
+                                );
+                                if let Some(pos) = new_pos {
+                                    ui.ctx().send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                                }
+                                ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(new_size));
+                                if let Some(pip) = self.pip.as_mut() {
+                                    pip.last_size = new_size;
+                                    pip.user_resized = true;
+                                    pip.compositor_resize_dir = None;
+                                    pip.pending_aspect_snap = None;
+                                }
+                            }
+                        } else {
+                            active_resize = None;
+                            if let Some(pip) = self.pip.as_mut() {
+                                pip.active_resize = None;
+                            }
+                        }
+                    } else if let Some(aspect) = locked_aspect {
+                        // During compositor-driven resize on Wayland (North/West/NorthEast/etc.),
+                        // KWin anchors the opposite edge/corner while dragging; snap cleanly to the
+                        // exact aspect ratio (respecting the dragged axis) as soon as dragging settles.
+                        let active_dir = compositor_resize_dir
+                            .filter(|(_, ts)| ts.elapsed() < PIP_COMPOSITOR_RESIZE_IDLE)
+                            .map(|(d, _)| d);
+                        let prev_size = self
+                            .pip
+                            .as_ref()
+                            .map(|p| p.last_size)
+                            .unwrap_or(current_size);
+                        let ideal = compute_compositor_locked_size(
+                            current_size,
+                            prev_size,
+                            active_dir,
+                            aspect,
+                            PIP_MIN_WIDTH,
+                            max_pip_w,
+                        );
+                        let off_ratio = (current_size.x - ideal.x).abs() > 3.0
+                            || (current_size.y - ideal.y).abs() > 3.0;
+                        if off_ratio {
+                            let now = Instant::now();
+                            match pending_aspect_snap {
+                                Some((seen_size, since))
+                                    if (seen_size.x - current_size.x).abs() < 1.0
+                                        && (seen_size.y - current_size.y).abs() < 1.0 =>
+                                {
+                                    if now.duration_since(since) >= PIP_SNAP_DEBOUNCE {
+                                        ui.ctx()
+                                            .send_viewport_cmd(ViewportCommand::InnerSize(ideal));
+                                        if let Some(pip) = self.pip.as_mut() {
+                                            pip.last_size = ideal;
+                                            pip.user_resized = true;
+                                            pip.pending_aspect_snap = None;
+                                            pip.compositor_resize_dir = None;
+                                        }
+                                    } else {
+                                        ui.ctx().request_repaint_after(PIP_SNAP_DEBOUNCE);
+                                    }
+                                }
+                                _ => {
+                                    if let Some(pip) = self.pip.as_mut() {
+                                        pip.pending_aspect_snap = Some((current_size, now));
+                                        pip.user_resized = true;
+                                        if let Some((dir, _)) = pip.compositor_resize_dir {
+                                            pip.compositor_resize_dir = Some((dir, now));
+                                        }
+                                    }
+                                    ui.ctx().request_repaint_after(PIP_SNAP_DEBOUNCE);
+                                }
+                            }
+                        } else if let Some(pip) = self.pip.as_mut() {
+                            pip.pending_aspect_snap = None;
+                            if (current_size.x - pip.last_size.x).abs() > 2.0
+                                || (current_size.y - pip.last_size.y).abs() > 2.0
+                            {
+                                pip.last_size = current_size;
+                                pip.user_resized = true;
+                                if let Some((dir, _)) = pip.compositor_resize_dir {
+                                    pip.compositor_resize_dir = Some((dir, Instant::now()));
+                                }
+                            } else if pip
+                                .compositor_resize_dir
+                                .is_some_and(|(_, ts)| ts.elapsed() >= PIP_COMPOSITOR_RESIZE_IDLE)
+                            {
+                                pip.compositor_resize_dir = None;
+                            }
+                        }
+                    } else if let Some(pip) = self.pip.as_mut()
+                        && ((current_size.x - pip.last_size.x).abs() > 2.0
+                            || (current_size.y - pip.last_size.y).abs() > 2.0)
+                    {
+                        pip.last_size = current_size;
+                        pip.user_resized = true;
+                    }
+                }
+
+                // Ctrl + Scroll (or trackpad pinch) resizes PiP cleanly locked to aspect ratio.
+                // Read raw wheel/zoom events directly rather than smoothed `zoom_delta()` so one
+                // mouse wheel notch triggers one crisp ~40px step instead of repeating across
+                // ~10 animation smoothing frames.
+                let wheel_delta_w: f32 = ui.input(|i| {
+                    let mut total = 0.0_f32;
+                    for event in &i.events {
+                        match event {
+                            egui::Event::MouseWheel {
+                                unit,
+                                delta,
+                                modifiers,
+                                ..
+                            } if modifiers.ctrl || modifiers.command => {
+                                let step = match unit {
+                                    egui::MouseWheelUnit::Line => {
+                                        delta.y.clamp(-1.0, 1.0) * 40.0
+                                    }
+                                    egui::MouseWheelUnit::Point => {
+                                        (delta.y / 30.0).clamp(-1.5, 1.5) * 40.0
+                                    }
+                                    egui::MouseWheelUnit::Page => delta.y.signum() * 64.0,
+                                };
+                                total += step;
+                            }
+                            egui::Event::Zoom(factor) if (*factor - 1.0).abs() > 0.001 => {
+                                total += current_size.x * (*factor - 1.0) * 0.5;
+                            }
+                            _ => {}
+                        }
+                    }
+                    total
+                });
+                if size_settled && wheel_delta_w.abs() >= 1.0 && active_resize.is_none() {
+                    let base_w = self
+                        .pip
+                        .as_ref()
+                        .map(|p| p.last_size.x)
+                        .unwrap_or(current_size.x);
+                    let target_w = (base_w + wheel_delta_w).clamp(PIP_MIN_WIDTH, max_pip_w);
+                    let r = locked_aspect.unwrap_or_else(|| {
+                        (current_size.x / current_size.y.max(1.0)).clamp(0.5, 4.0)
+                    });
+                    let new_size = compute_aspect_locked_size(target_w, r, PIP_MIN_WIDTH, max_pip_w);
+                    ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(new_size));
+                    if let Some(pip) = self.pip.as_mut() {
+                        pip.last_size = new_size;
+                        pip.user_resized = true;
+                        pip.compositor_resize_dir = None;
+                        pip.pending_aspect_snap = None;
+                    }
+                }
+
+                let painter = ui.painter_at(available);
+                // When the window itself matches the locked aspect ratio (within ~3% rounding
+                // tolerance), fill `available` edge-to-edge so there is never even a 1px black bar.
+                let video_rect = if let Some(r) = locked_aspect {
+                    let win_r = available.width() / available.height().max(1.0);
+                    if (win_r - r).abs() <= 0.03 {
+                        available
+                    } else {
+                        fit_aspect_ratio(available, slot.aspect_ratio, snapshot.source_aspect)
+                    }
+                } else {
+                    available
+                };
+
+                painter.rect_filled(available, 0.0, Color32::BLACK);
+                painter.rect_filled(video_rect, 0.0, Color32::from_rgb(16, 19, 25));
+
+                if !self.config.nvr.password.is_empty() {
+                    let defer_fbo = active_resize.is_some()
+                        || compositor_resize_dir
+                            .is_some_and(|(_, ts)| ts.elapsed() < PIP_COMPOSITOR_RESIZE_IDLE);
+                    self.player
+                        .paint_slot(&painter, slot_idx, video_rect, defer_fbo);
+                }
+
+                // Subtle hairline frame so borderless PiP remains visible over dark fullscreen apps.
+                painter.rect_stroke(
+                    available,
+                    0.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 134, 158, 120)),
+                    StrokeKind::Inside,
+                );
+
+                let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                let pointer_in_window =
+                    pointer_pos.is_some_and(|pos| available.contains(pos));
+
+                // Status message when frame is not yet ready.
+                if !snapshot.has_frame {
+                    let msg = if self.config.nvr.password.is_empty() {
+                        "Set NVR password in Settings".to_owned()
+                    } else {
+                        match &snapshot.status {
+                            PlaybackStatus::Idle => "Idle".to_owned(),
+                            PlaybackStatus::Connecting => {
+                                format!("Loading CH{}…", slot.channel)
+                            }
+                            PlaybackStatus::Retrying {
+                                attempt,
+                                max_attempts,
+                            } => format!("Reconnecting ({attempt}/{max_attempts})…"),
+                            PlaybackStatus::Playing => "Waiting for keyframe…".to_owned(),
+                            PlaybackStatus::Failed(err) => err.clone(),
+                        }
+                    };
+                    painter.text(
+                        available.center() - egui::vec2(0.0, if is_failed { 14.0 } else { 0.0 }),
+                        Align2::CENTER_CENTER,
+                        msg,
+                        FontId::proportional(13.0),
+                        Color32::from_rgb(228, 234, 244),
+                    );
+                }
+
+                let show_hud = (pointer_in_window || !snapshot.has_frame) && active_resize.is_none();
+
+                // Track whether any interactive button (HUD buttons or Retry) is hovered/clicked
+                // so dragging works seamlessly on BOTH the video AND the HUD title area.
+                let mut button_interacted = false;
+
+                if show_hud {
+                    let status_dot = match snapshot.status {
+                        PlaybackStatus::Playing => Color32::from_rgb(72, 214, 128),
+                        PlaybackStatus::Connecting | PlaybackStatus::Retrying { .. } => {
+                            Color32::from_rgb(236, 192, 68)
+                        }
+                        PlaybackStatus::Failed(_) => Color32::from_rgb(232, 84, 84),
+                        PlaybackStatus::Idle => Color32::from_rgb(130, 140, 156),
+                    };
+
+                    egui::Area::new(egui::Id::unique("pip_hover_hud"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(available.min)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(10, 12, 16, 200))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width((available.width() - 16.0).max(120.0));
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot_rect.center(),
+                                            4.0,
+                                            status_dot,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&active_label)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(240, 244, 250)),
+                                            )
+                                            .truncate(),
+                                        );
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let exit_btn = ui
+                                                    .small_button("Exit")
+                                                    .on_hover_text("Restore main window (Esc / P)");
+                                                if exit_btn.hovered()
+                                                    || exit_btn.is_pointer_button_down_on()
+                                                {
+                                                    button_interacted = true;
+                                                }
+                                                if exit_btn.clicked() {
+                                                    exit_requested = true;
+                                                }
+
+                                                let snap_btn = ui
+                                                    .add_enabled(
+                                                        snapshot.has_frame,
+                                                        egui::Button::new("Snap").small(),
+                                                    )
+                                                    .on_hover_text("Save PNG snapshot");
+                                                if snap_btn.hovered()
+                                                    || snap_btn.is_pointer_button_down_on()
+                                                {
+                                                    button_interacted = true;
+                                                }
+                                                if snap_btn.clicked() {
+                                                    take_snapshot = true;
+                                                }
+
+                                                let stream_btn = ui
+                                                    .small_button(slot.stream.label())
+                                                    .on_hover_text("Toggle Main / Extra stream");
+                                                if stream_btn.hovered()
+                                                    || stream_btn.is_pointer_button_down_on()
+                                                {
+                                                    button_interacted = true;
+                                                }
+                                                if stream_btn.clicked() {
+                                                    new_stream = Some(match slot.stream {
+                                                        StreamProfile::Main => StreamProfile::Extra,
+                                                        StreamProfile::Extra => StreamProfile::Main,
+                                                    });
+                                                }
+
+                                                if max_channels > 1 {
+                                                    let next_btn = ui
+                                                        .small_button("▶")
+                                                        .on_hover_text("Next camera channel");
+                                                    if next_btn.hovered()
+                                                        || next_btn.is_pointer_button_down_on()
+                                                    {
+                                                        button_interacted = true;
+                                                    }
+                                                    if next_btn.clicked() {
+                                                        let next = if slot.channel >= max_channels {
+                                                            1
+                                                        } else {
+                                                            slot.channel + 1
+                                                        };
+                                                        new_channel = Some(next);
+                                                    }
+
+                                                    let prev_btn = ui
+                                                        .small_button("◀")
+                                                        .on_hover_text("Previous camera channel");
+                                                    if prev_btn.hovered()
+                                                        || prev_btn.is_pointer_button_down_on()
+                                                    {
+                                                        button_interacted = true;
+                                                    }
+                                                    if prev_btn.clicked() {
+                                                        let prev = if slot.channel <= 1 {
+                                                            max_channels
+                                                        } else {
+                                                            slot.channel - 1
+                                                        };
+                                                        new_channel = Some(prev);
+                                                    }
+                                                }
+
+                                                if self.is_kde_wayland
+                                                    && !self.kde_pip_rule_installed
+                                                {
+                                                    let kde_btn = ui
+                                                        .small_button("KDE Top")
+                                                        .on_hover_text(
+                                                            "Install KDE Plasma KWin Overlay rule \
+                                                             so PiP stays above fullscreen apps \
+                                                             (e.g. Remmina)",
+                                                        );
+                                                    if kde_btn.hovered()
+                                                        || kde_btn.is_pointer_button_down_on()
+                                                    {
+                                                        button_interacted = true;
+                                                    }
+                                                    if kde_btn.clicked() {
+                                                        trigger_install_kde_rule = true;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        });
+                }
+
+                if is_failed && !self.config.nvr.password.is_empty() {
+                    let btn_rect = Rect::from_center_size(
+                        available.center() + egui::vec2(0.0, 22.0),
+                        egui::vec2(96.0, 26.0),
+                    );
+                    let resp = ui.put(btn_rect, egui::Button::new("Retry"));
+                    if resp.clicked() {
+                        trigger_reconnect = true;
+                        button_interacted = true;
+                    } else if resp.hovered() || resp.is_pointer_button_down_on() {
+                        button_interacted = true;
+                    }
+                }
+
+                // Visible bottom-center toast for PiP actions (e.g. Snapshot or KDE rule status).
+                if let Some(toast_msg) = &active_toast {
+                    let toast_galley = painter.layout_no_wrap(
+                        toast_msg.clone(),
+                        FontId::proportional(11.5),
+                        Color32::from_rgb(240, 246, 252),
+                    );
+                    let toast_size =
+                        egui::vec2(toast_galley.size().x + 16.0, toast_galley.size().y + 8.0);
+                    let toast_rect = Rect::from_center_size(
+                        egui::pos2(
+                            available.center().x,
+                            available.bottom() - toast_size.y * 0.5 - 8.0,
+                        ),
+                        toast_size,
+                    );
+                    painter.rect_filled(
+                        toast_rect,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(12, 16, 22, 220),
+                    );
+                    painter.galley(
+                        toast_rect.min + egui::vec2(8.0, 4.0),
+                        toast_galley,
+                        Color32::WHITE,
+                    );
+                }
+
+                // Background interaction for context menu.
+                let bg_response = ui.interact(
+                    available,
+                    ui.scope_id().with("pip_video_surface"),
+                    egui::Sense::click(),
+                );
+
+                bg_response.context_menu(|ui| {
+                    ui.label(RichText::new(&active_label).strong());
+                    ui.separator();
+
+                    ui.menu_button("Channel", |ui| {
+                        for (ch, label) in &channel_titles {
+                            if ui.selectable_label(slot.channel == *ch, label).clicked() {
+                                new_channel = Some(*ch);
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Stream Profile", |ui| {
+                        for profile in [StreamProfile::Main, StreamProfile::Extra] {
+                            if ui
+                                .selectable_label(slot.stream == profile, profile.label())
+                                .clicked()
+                            {
+                                new_stream = Some(profile);
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.menu_button("Aspect Ratio", |ui| {
+                        for mode in AspectRatioMode::ALL {
+                            if ui
+                                .selectable_label(slot.aspect_ratio == mode, mode.label())
+                                .clicked()
+                            {
+                                new_aspect = Some(mode);
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            snapshot.has_frame,
+                            egui::Button::new("Save Snapshot (.png)"),
+                        )
+                        .clicked()
+                    {
+                        take_snapshot = true;
+                        ui.close();
+                    }
+                    if ui.button("Reconnect Camera").clicked() {
+                        trigger_reconnect = true;
+                        ui.close();
+                    }
+                    if ui.button("Reset Default Size (640×360)").clicked() {
+                        reset_default_size = true;
+                        ui.close();
+                    }
+
+                    ui.separator();
+                    let top_label = if always_on_top {
+                        "✓ Always on Top"
+                    } else {
+                        "Always on Top"
+                    };
+                    if ui.button(top_label).clicked() {
+                        toggle_always_on_top = true;
+                        ui.close();
+                    }
+                    let border_label = if borderless {
+                        "Show Window Titlebar"
+                    } else {
+                        "Hide Window Titlebar"
+                    };
+                    if ui.button(border_label).clicked() {
+                        toggle_borderless = true;
+                        ui.close();
+                    }
+
+                    if self.is_kde_wayland {
+                        ui.separator();
+                        if self.kde_pip_rule_installed {
+                            if ui.button("✓ KDE Above-Fullscreen Rule (Re-apply)").clicked() {
+                                trigger_install_kde_rule = true;
+                                ui.close();
+                            }
+                            if ui.button("Remove KDE PiP Rule").clicked() {
+                                trigger_remove_kde_rule = true;
+                                ui.close();
+                            }
+                        } else if ui.button("Enable KDE Above-Fullscreen Rule").clicked() {
+                            trigger_install_kde_rule = true;
+                            ui.close();
+                        }
+                    }
+
+                    ui.separator();
+                    if ui.button("Exit Picture-in-Picture (Esc)").clicked() {
+                        exit_requested = true;
+                        ui.close();
+                    }
+                });
+
+                // Aspect-locked edge resize & instant compositor move on `primary_pressed()`.
+                let menu_open = egui::Popup::is_any_open(ui.ctx());
+                if !button_interacted && !menu_open && active_resize.is_none() {
+                    let resize_dir = if borderless {
+                        pointer_pos.and_then(|pos| {
+                            detect_pip_resize_direction(available, pos, PIP_RESIZE_MARGIN)
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(dir) = resize_dir {
+                        ui.ctx().set_cursor_icon(resize_cursor_icon(dir));
+                        if ui.input(|i| i.pointer.primary_pressed()) {
+                            // Use custom live-locked resize whenever the top-left corner can stay
+                            // fixed (East/South/SouthEast) or OuterPosition is available (Windows/X11).
+                            // On Wayland, North/West/NorthEast/NorthWest/SouthWest delegate to KWin's
+                            // BeginResize so the opposite side stays anchored, then snap cleanly to
+                            // the locked aspect ratio once dragging settles.
+                            let can_anchor_live = locked_aspect.is_some()
+                                && (matches!(
+                                    dir,
+                                    ResizeDirection::East
+                                        | ResizeDirection::South
+                                        | ResizeDirection::SouthEast
+                                ) || vp_outer_pos.is_some());
+                            if can_anchor_live
+                                && let Some(aspect) = locked_aspect
+                                && let Some(start_pointer) = pointer_pos
+                            {
+                                if let Some(pip) = self.pip.as_mut() {
+                                    pip.active_resize = Some(PipActiveResize {
+                                        direction: dir,
+                                        aspect,
+                                        start_size: current_size,
+                                        start_pointer,
+                                        start_outer_pos: vp_outer_pos,
+                                    });
+                                }
+                            } else {
+                                if let Some(pip) = self.pip.as_mut() {
+                                    pip.compositor_resize_dir = Some((dir, Instant::now()));
+                                }
+                                ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+                            }
+                        }
+                    } else if pointer_in_window && ui.input(|i| i.pointer.primary_pressed()) {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                }
+            });
+
+        if let Some(ch) = new_channel
+            && let Some(pip) = self.pip.as_mut()
+        {
+            pip.slot.channel = ch;
+            self.update_pip_title(ui.ctx());
+        }
+        if let Some(stream) = new_stream
+            && let Some(pip) = self.pip.as_mut()
+        {
+            pip.slot.stream = stream;
+        }
+        if let Some(aspect_mode) = new_aspect {
+            let current_w = self
+                .pip
+                .as_ref()
+                .map(|p| p.last_size.x)
+                .unwrap_or(DEFAULT_PIP_PHYSICAL_WIDTH);
+            if let Some(pip) = self.pip.as_mut() {
+                pip.slot.aspect_ratio = aspect_mode;
+                if let Some(r) = pip_locked_aspect(aspect_mode, snapshot.source_aspect) {
+                    let locked = compute_aspect_locked_size(current_w, r, PIP_MIN_WIDTH, max_pip_w);
+                    pip.target_size = locked;
+                    pip.last_size = locked;
+                    pip.compositor_resize_dir = None;
+                    pip.pending_aspect_snap = None;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(locked));
+                }
+            }
+        }
+        if reset_default_size {
+            self.clear_saved_pip_size();
+            let default_size = Self::default_pip_size(ui.ctx(), locked_aspect);
+            if let Some(pip) = self.pip.as_mut() {
+                pip.target_size = default_size;
+                pip.last_size = default_size;
+                pip.user_resized = false;
+                pip.compositor_resize_dir = None;
+                pip.pending_aspect_snap = None;
+            }
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::InnerSize(default_size));
+            self.set_pip_toast(format!(
+                "Reset size to {}×{}",
+                default_size.x.round() as i32,
+                default_size.y.round() as i32
+            ));
+        }
+        if toggle_always_on_top && let Some(pip) = self.pip.as_mut() {
+            pip.always_on_top = !pip.always_on_top;
+            let level = if pip.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            };
+            ui.ctx().send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
+        if toggle_borderless && let Some(pip) = self.pip.as_mut() {
+            pip.borderless = !pip.borderless;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Decorations(!pip.borderless));
+        }
+        if take_snapshot {
+            let ch = self.pip.as_ref().map(|p| p.slot.channel).unwrap_or(slot.channel);
+            self.take_live_snapshot(slot_idx, ch);
+        }
+        if trigger_reconnect {
+            self.player.reconnect_slot(slot_idx);
+        }
+        if trigger_install_kde_rule {
+            self.install_kde_pip_rule();
+        }
+        if trigger_remove_kde_rule {
+            self.remove_kde_pip_rule();
+        }
+        if exit_requested {
+            self.exit_pip(ui.ctx());
+        }
+    }
+}
+
+fn pip_locked_aspect(mode: AspectRatioMode, source_aspect: Option<f32>) -> Option<f32> {
+    match mode {
+        AspectRatioMode::SixteenByNine => Some(16.0 / 9.0),
+        AspectRatioMode::FourByThree => Some(4.0 / 3.0),
+        AspectRatioMode::Original => {
+            let native = source_aspect
+                .filter(|a| a.is_finite() && *a > 0.2 && *a < 6.0)
+                .unwrap_or(16.0 / 9.0);
+            Some(native)
+        }
+        AspectRatioMode::Fill => None,
+    }
+}
+
+fn compute_aspect_locked_size(
+    desired_width: f32,
+    aspect: f32,
+    min_width: f32,
+    max_width: f32,
+) -> egui::Vec2 {
+    let ratio = if aspect.is_finite() && aspect > 0.2 {
+        aspect
+    } else {
+        16.0 / 9.0
+    };
+    let effective_min_w = min_width.max(PIP_MIN_HEIGHT * ratio);
+    let effective_max_w = max_width.max(effective_min_w);
+    let w = desired_width.clamp(effective_min_w, effective_max_w).round();
+    let h = (w / ratio).round().max(PIP_MIN_HEIGHT);
+    egui::vec2(w, h)
+}
+
+fn compute_compositor_locked_size(
+    current_size: egui::Vec2,
+    prev_size: egui::Vec2,
+    dir: Option<ResizeDirection>,
+    aspect: f32,
+    min_width: f32,
+    max_width: f32,
+) -> egui::Vec2 {
+    let desired_w = match dir {
+        Some(ResizeDirection::North | ResizeDirection::South) => current_size.y * aspect,
+        Some(ResizeDirection::East | ResizeDirection::West) => current_size.x,
+        Some(
+            ResizeDirection::NorthEast
+            | ResizeDirection::NorthWest
+            | ResizeDirection::SouthEast
+            | ResizeDirection::SouthWest,
+        ) => 0.5 * (current_size.x + current_size.y * aspect),
+        None => {
+            let dx = (current_size.x - prev_size.x).abs();
+            let dy = (current_size.y - prev_size.y).abs();
+            if dy > dx * 1.15 {
+                current_size.y * aspect
+            } else {
+                current_size.x
+            }
+        }
+    };
+    compute_aspect_locked_size(desired_w, aspect, min_width, max_width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_live_pip_resize(
+    dir: ResizeDirection,
+    pointer_local: egui::Pos2,
+    start_pointer: egui::Pos2,
+    cur_outer_pos: Option<egui::Pos2>,
+    start_outer_pos: Option<egui::Pos2>,
+    start_size: egui::Vec2,
+    aspect: f32,
+    min_width: f32,
+    max_width: f32,
+) -> (egui::Vec2, Option<egui::Pos2>) {
+    match dir {
+        ResizeDirection::East => {
+            let size = compute_aspect_locked_size(pointer_local.x, aspect, min_width, max_width);
+            (size, None)
+        }
+        ResizeDirection::South => {
+            let size =
+                compute_aspect_locked_size(pointer_local.y * aspect, aspect, min_width, max_width);
+            (size, None)
+        }
+        ResizeDirection::SouthEast => {
+            let projected_w = 0.5 * (pointer_local.x + pointer_local.y * aspect);
+            let size = compute_aspect_locked_size(projected_w, aspect, min_width, max_width);
+            (size, None)
+        }
+        ResizeDirection::West
+        | ResizeDirection::North
+        | ResizeDirection::NorthWest
+        | ResizeDirection::NorthEast
+        | ResizeDirection::SouthWest => {
+            if let (Some(cur_pos), Some(start_pos)) = (cur_outer_pos, start_outer_pos) {
+                let global = egui::pos2(cur_pos.x + pointer_local.x, cur_pos.y + pointer_local.y);
+                let anchor_right = start_pos.x + start_size.x;
+                let anchor_bottom = start_pos.y + start_size.y;
+
+                let desired_w = match dir {
+                    ResizeDirection::West => anchor_right - global.x,
+                    ResizeDirection::North => (anchor_bottom - global.y) * aspect,
+                    ResizeDirection::NorthWest => {
+                        0.5 * ((anchor_right - global.x) + (anchor_bottom - global.y) * aspect)
+                    }
+                    ResizeDirection::NorthEast => {
+                        0.5 * ((global.x - start_pos.x) + (anchor_bottom - global.y) * aspect)
+                    }
+                    ResizeDirection::SouthWest => {
+                        0.5 * ((anchor_right - global.x) + (global.y - start_pos.y) * aspect)
+                    }
+                    _ => start_size.x,
+                };
+                let size = compute_aspect_locked_size(desired_w, aspect, min_width, max_width);
+                let new_x = match dir {
+                    ResizeDirection::West
+                    | ResizeDirection::NorthWest
+                    | ResizeDirection::SouthWest => (anchor_right - size.x).round(),
+                    _ => start_pos.x.round(),
+                };
+                let new_y = match dir {
+                    ResizeDirection::North
+                    | ResizeDirection::NorthWest
+                    | ResizeDirection::NorthEast => (anchor_bottom - size.y).round(),
+                    _ => start_pos.y.round(),
+                };
+                return (size, Some(egui::pos2(new_x, new_y)));
+            }
+
+            // Wayland fallback (OuterPosition is unsupported by xdg-shell): keep live aspect-locked
+            // resizing with zero black bars using pointer delta from the drag origin.
+            let dx = pointer_local.x - start_pointer.x;
+            let dy = pointer_local.y - start_pointer.y;
+            let desired_w = match dir {
+                ResizeDirection::West => start_size.x - dx,
+                ResizeDirection::North => (start_size.y - dy) * aspect,
+                ResizeDirection::NorthEast => {
+                    0.5 * ((start_size.x + dx) + (start_size.y - dy) * aspect)
+                }
+                ResizeDirection::NorthWest => {
+                    0.5 * ((start_size.x - dx) + (start_size.y - dy) * aspect)
+                }
+                ResizeDirection::SouthWest => {
+                    0.5 * ((start_size.x - dx) + (start_size.y + dy) * aspect)
+                }
+                _ => start_size.x,
+            };
+            let size = compute_aspect_locked_size(desired_w, aspect, min_width, max_width);
+            (size, None)
+        }
+    }
+}
+
+fn detect_pip_resize_direction(
+    rect: Rect,
+    pos: egui::Pos2,
+    margin: f32,
+) -> Option<ResizeDirection> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    let left = pos.x - rect.left() <= margin;
+    let right = rect.right() - pos.x <= margin;
+    let top = pos.y - rect.top() <= margin;
+    let bottom = rect.bottom() - pos.y <= margin;
+
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        _ => None,
+    }
+}
+
+const fn resize_cursor_icon(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+    }
 }
 
 impl eframe::App for OpenNvdApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_nvr_probe();
+        self.player.set_all_standby(true);
+        self.playback_player.set_render_suspended(true);
+
+        let hidden_since = *self.window_hidden_since.get_or_insert_with(Instant::now);
+
+        // Keep PiP camera running if the compositor transiently reports occluded; for the normal
+        // window, enter lightweight standby immediately and disconnect streams after 60s hidden.
+        if self.view_mode == ViewMode::Live
+            && self.pip.is_none()
+            && !self.config.nvr.password.is_empty()
+        {
+            if !self.background_streams_paused
+                && hidden_since.elapsed() >= BACKGROUND_DISCONNECT_DELAY
+            {
+                info!("Window hidden for 60s; pausing live RTSP streams to save resources");
+                self.player.sync_slots(&[]);
+                self.background_streams_paused = true;
+            } else if !self.background_streams_paused {
+                self.player.poll();
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.window_hidden_since = None;
+        self.playback_player.set_render_suspended(false);
+        if self.background_streams_paused {
+            self.background_streams_paused = false;
+            self.status_message = "Resumed live streams".to_owned();
+        }
+
         if let Some(fs) = ui.input(|i| i.viewport().fullscreen) {
             self.is_fullscreen = fs;
         }
-        if ui.input(|i| i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::B)) {
-            self.sidebar_visible = !self.sidebar_visible;
+
+        if self.pip.is_none() {
+            self.poll_pending_window_restore(ui.ctx());
+            let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            if self.pending_window_restore.is_none() && !is_maximized && !self.is_fullscreen {
+                let sz = ui.ctx().content_rect().size();
+                if sz.x >= NORMAL_MIN_WINDOW_SIZE.x - 1.0 && sz.y >= NORMAL_MIN_WINDOW_SIZE.y - 1.0
+                {
+                    self.last_normal_window_size = sz;
+                }
+            }
         }
-        if ui.input(|i| i.key_pressed(Key::F11)) {
-            self.set_fullscreen(ui.ctx(), !self.is_fullscreen);
-        } else if self.is_fullscreen
-            && self.maximized_slot.is_none()
-            && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(Key::Escape))
-        {
-            self.set_fullscreen(ui.ctx(), false);
+
+        let wants_kb = ui.ctx().egui_wants_keyboard_input();
+
+        if self.pip.is_some() {
+            if !wants_kb
+                && (ui.input(|i| i.key_pressed(Key::Escape))
+                    || ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::P)))
+            {
+                self.exit_pip(ui.ctx());
+            }
+        } else {
+            if ui.input(|i| {
+                i.modifiers.matches_logically(Modifiers::COMMAND) && i.key_pressed(Key::B)
+            }) {
+                self.sidebar_visible = !self.sidebar_visible;
+            }
+            if ui.input(|i| i.key_pressed(Key::F11)) {
+                self.set_fullscreen(ui.ctx(), !self.is_fullscreen);
+            } else if self.is_fullscreen
+                && self.maximized_slot.is_none()
+                && !wants_kb
+                && ui.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.set_fullscreen(ui.ctx(), false);
+            } else if self.view_mode == ViewMode::Live
+                && !wants_kb
+                && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::P))
+            {
+                let target = self.maximized_slot.unwrap_or(0);
+                self.enter_pip(ui.ctx(), target);
+            }
         }
 
         self.poll_nvr_probe();
@@ -1587,6 +3117,11 @@ impl eframe::App for OpenNvdApp {
         // Keep polling at a gentle cadence while live streams or playback are active.
         if !self.config.nvr.password.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+
+        if self.pip.is_some() {
+            self.draw_pip_view(ui);
+            return;
         }
 
         self.draw_top_bar(ui);
@@ -1608,7 +3143,132 @@ impl eframe::App for OpenNvdApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let Some(pip) = self.pip.take()
+            && pip.size_settled
+            && pip.user_resized
+        {
+            self.persist_pip_size(pip.last_size);
+        }
         self.player.shutdown(gl);
         self.playback_player.shutdown(gl);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_pip_resize_direction_identifies_corners_edges_and_interior() {
+        let rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(480.0, 270.0));
+        assert_eq!(
+            detect_pip_resize_direction(rect, egui::pos2(2.0, 2.0), 8.0),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            detect_pip_resize_direction(rect, egui::pos2(478.0, 268.0), 8.0),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(
+            detect_pip_resize_direction(rect, egui::pos2(240.0, 3.0), 8.0),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            detect_pip_resize_direction(rect, egui::pos2(476.0, 135.0), 8.0),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            detect_pip_resize_direction(rect, egui::pos2(240.0, 135.0), 8.0),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_aspect_locked_size_enforces_ratio_and_bounds() {
+        let s = compute_aspect_locked_size(640.0, 16.0 / 9.0, 240.0, 1280.0);
+        assert_eq!(s, egui::vec2(640.0, 360.0));
+
+        let tiny = compute_aspect_locked_size(100.0, 16.0 / 9.0, 240.0, 1280.0);
+        assert_eq!(tiny, egui::vec2(240.0, 135.0));
+
+        let four_three = compute_aspect_locked_size(400.0, 4.0 / 3.0, 240.0, 1280.0);
+        assert_eq!(four_three, egui::vec2(400.0, 300.0));
+    }
+
+    #[test]
+    fn compute_live_pip_resize_locks_all_edges_on_wayland_and_anchors_on_x11_windows() {
+        let (east_size, east_pos) = compute_live_pip_resize(
+            ResizeDirection::East,
+            egui::pos2(512.0, 100.0),
+            egui::pos2(638.0, 100.0),
+            None,
+            None,
+            egui::vec2(640.0, 360.0),
+            16.0 / 9.0,
+            240.0,
+            1280.0,
+        );
+        assert_eq!(east_size, egui::vec2(512.0, 288.0));
+        assert_eq!(east_pos, None);
+
+        // Wayland (outer_pos = None) pulling NorthEast up-right grows strictly in 16:9
+        let (wl_ne_size, wl_ne_pos) = compute_live_pip_resize(
+            ResizeDirection::NorthEast,
+            egui::pos2(720.0, -43.0),
+            egui::pos2(640.0, 2.0),
+            None,
+            None,
+            egui::vec2(640.0, 360.0),
+            16.0 / 9.0,
+            240.0,
+            1280.0,
+        );
+        assert_eq!(wl_ne_size, egui::vec2(720.0, 405.0));
+        assert_eq!(wl_ne_pos, None);
+
+        // Anchoring bottom-left when dragging NorthEast on X11/Windows
+        let start_pos = egui::pos2(16.0, 704.0);
+        let start_size = egui::vec2(640.0, 360.0);
+        let (ne_size, ne_pos) = compute_live_pip_resize(
+            ResizeDirection::NorthEast,
+            egui::pos2(800.0, -90.0),
+            egui::pos2(640.0, 0.0),
+            Some(start_pos),
+            Some(start_pos),
+            start_size,
+            16.0 / 9.0,
+            240.0,
+            1280.0,
+        );
+        assert_eq!(ne_size, egui::vec2(800.0, 450.0));
+        let pos = ne_pos.expect("anchored outer pos");
+        assert_eq!(pos.x, 16.0);
+        assert!((pos.y + ne_size.y - (start_pos.y + start_size.y)).abs() <= 1.0);
+    }
+
+    #[test]
+    fn compute_compositor_locked_size_respects_edge_axis() {
+        let prev = egui::vec2(640.0, 360.0);
+        // Pulling North edge upward drives width from the new height
+        let north = compute_compositor_locked_size(
+            egui::vec2(640.0, 450.0),
+            prev,
+            Some(ResizeDirection::North),
+            16.0 / 9.0,
+            240.0,
+            1280.0,
+        );
+        assert_eq!(north, egui::vec2(800.0, 450.0));
+
+        // Pulling West edge outward drives height from the new width
+        let west = compute_compositor_locked_size(
+            egui::vec2(800.0, 360.0),
+            prev,
+            Some(ResizeDirection::West),
+            16.0 / 9.0,
+            240.0,
+            1280.0,
+        );
+        assert_eq!(west, egui::vec2(800.0, 450.0));
     }
 }

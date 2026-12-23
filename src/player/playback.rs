@@ -128,6 +128,7 @@ struct PlaybackRuntime {
     mpv: Box<Mpv>,
 
     needs_render: Arc<AtomicBool>,
+    render_suspended: Arc<AtomicBool>,
     egui_ctx: egui::Context,
     get_proc_address: Option<GlProcAddressFn>,
 
@@ -194,6 +195,7 @@ impl PlaybackRuntime {
             fbo: None,
             mpv: Box::new(mpv),
             needs_render: Arc::new(AtomicBool::new(false)),
+            render_suspended: Arc::new(AtomicBool::new(false)),
             egui_ctx,
             get_proc_address,
             current_url: None,
@@ -494,10 +496,13 @@ impl PlaybackRuntime {
             .map_err(|err| format!("failed to create playback mpv GL context: {err:?}"))?;
 
         let needs_render = Arc::clone(&self.needs_render);
+        let render_suspended = Arc::clone(&self.render_suspended);
         let egui_ctx = self.egui_ctx.clone();
         render_ctx.set_update_callback(move || {
             needs_render.store(true, Ordering::Release);
-            egui_ctx.request_repaint();
+            if !render_suspended.load(Ordering::Acquire) {
+                egui_ctx.request_repaint();
+            }
         });
 
         self.render_ctx = Some(render_ctx);
@@ -771,6 +776,18 @@ impl MpvPlaybackPlayer {
             && let Ok(mut guard) = rt.lock()
         {
             guard.seek_absolute(pos_secs);
+        }
+    }
+
+    pub fn set_render_suspended(&mut self, suspended: bool) {
+        if let Some(rt) = &self.runtime
+            && let Ok(guard) = rt.lock()
+        {
+            let prev = guard.render_suspended.swap(suspended, Ordering::AcqRel);
+            if prev && !suspended && guard.current_url.is_some() {
+                guard.needs_render.store(true, Ordering::Release);
+                guard.egui_ctx.request_repaint();
+            }
         }
     }
 

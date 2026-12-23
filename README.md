@@ -32,7 +32,9 @@ Pre-built packages for Linux and Windows (along with `SHA256SUMS.txt`) are publi
   - Reorder presets with `↑`/`↓` (saved immediately), with explicit contextual **Save / Undo** for per-preset edits.
 - **Per-camera Aspect Ratio (`16:9`, `Original`, `Fill`, `4:3`)** saved per slot inside each preset — fixes streams opening squished in `4:3`.
 - **Smooth draggable layout dividers** between camera slots (saved per preset, double-click a divider to reset), using deferred FBO reallocation + GPU `glBlitFramebuffer` scaling for stutter-free dragging.
-- **Double-click any camera** to maximize it instantaneously without reconnecting (`Esc` or double-click again to restore).
+- **Double-click any camera** to maximize it instantaneously without reconnecting (`Esc` or double-click again to restore), while hidden slots suspend OpenGL rendering and UI repaints.
+- **Picture-in-Picture (PiP) mode** (`P`, top-bar **PiP** button, or `Right-click → Picture-in-Picture`): turns OpenNVD into a compact, borderless, draggable & aspect-locked floating single-camera monitor (opens at `640×360` in the bottom-left corner, restores previous window size/state on exit) with hover-only controls (switch channel, toggle `Main`/`Extra`, snapshot, restore) and `Ctrl+Scroll` scaling, automatically pausing the other slots to save CPU/GPU/bandwidth. Includes native Always-on-Top on Windows/X11 and a one-click **KDE Plasma Wayland KWin Overlay Rule** so PiP floats above fullscreen apps (such as Remmina).
+- **Smart background power saving**: suspends OpenGL rendering & UI repaint wakeups immediately when minimized/occluded (for instant 0 ms resume) and automatically pauses idle live RTSP streams after 60 seconds hidden to drop CPU, GPU, and network usage to zero.
 - **Bounded auto-retries** (stops retrying disconnected/empty channels after 3 attempts and presents a manual **Retry** button).
 - **Instant native-resolution PNG Snapshots** (`Right-click → Save Snapshot (.png)` → `Pictures/OpenNVD`).
 - **Auto-connect in background** to fetch recorder model (`updateSerial`), NVR clock, and channel names via Intelbras/Dahua HTTP CGI Digest Authentication.
@@ -50,10 +52,12 @@ Pre-built packages for Linux and Windows (along with `SHA256SUMS.txt`) are publi
 |---|---|
 | `Ctrl+B` | Hide / show sidebar |
 | `F11` | Toggle window fullscreen |
-| `Esc` | Exit maximized camera slot (or exit fullscreen) |
+| `P` | Toggle Picture-in-Picture mode for 1 camera in Live View |
+| `Ctrl+Scroll` (in PiP) | Resize PiP window smoothly locked to aspect ratio |
+| `Esc` | Exit Picture-in-Picture, maximized camera slot, or fullscreen |
 | `Space` | Play / Pause in Recordings view |
 | Double-click camera | Maximize / restore camera slot in Live View |
-| Right-click camera | Aspect ratio, stream (`Main`/`Extra`), channel, maximize, snapshot, reconnect |
+| Right-click camera | Aspect ratio, stream (`Main`/`Extra`), channel, maximize, PiP, snapshot, reconnect |
 | Drag divider / Double-click divider | Resize camera split / reset to default split |
 | Right-click preset | Edit, Duplicate, Delete preset |
 | Right-click recording clip | Play or Export clip |
@@ -83,6 +87,7 @@ src/
 └── ui/
     ├── mod.rs           # UI module exports
     ├── layout.rs        # Responsive 1..4 slot geometry, draggable dividers & aspect fitting
+    ├── pip_kde.rs       # KDE Plasma Wayland KWin Overlay window rule helper for PiP
     └── playback.rs      # Recordings view (calendar, 24h timeline, hybrid scrubber, export UI)
 
 assets/                  # Round SVG/PNG/ICO app icons, .desktop entry & AppStream MetaInfo

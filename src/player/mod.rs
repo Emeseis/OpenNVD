@@ -159,6 +159,23 @@ impl PlayerManager {
         }
     }
 
+    /// Puts a single live camera slot into low-power standby (suppresses repaints/OpenGL renders
+    /// and skips non-keyframe decoding while keeping the RTSP connection alive for fast resume).
+    pub fn set_slot_standby(&mut self, slot_idx: usize, standby: bool) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_slot_standby(slot_idx, standby);
+        #[cfg(not(feature = "mpv"))]
+        let _ = (slot_idx, standby);
+    }
+
+    /// Sets low-power standby state on all live camera slots.
+    pub fn set_all_standby(&mut self, standby: bool) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_all_standby(standby);
+        #[cfg(not(feature = "mpv"))]
+        let _ = standby;
+    }
+
     /// Polls playback state, aspect ratio telemetry, and handles automatic reconnection timers.
     pub fn poll(&mut self) {
         #[cfg(feature = "mpv")]
@@ -316,6 +333,14 @@ impl PlaybackPlayer {
         self.inner.seek_absolute(pos_secs);
         #[cfg(not(feature = "mpv"))]
         let _ = pos_secs;
+    }
+
+    /// Suspends or resumes repaint wakeups from the playback engine (used when window is hidden).
+    pub fn set_render_suspended(&mut self, suspended: bool) {
+        #[cfg(feature = "mpv")]
+        self.inner.set_render_suspended(suspended);
+        #[cfg(not(feature = "mpv"))]
+        let _ = suspended;
     }
 
     pub fn poll(&mut self) {

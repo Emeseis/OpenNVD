@@ -132,6 +132,7 @@ struct SlotRuntime {
     mpv: Box<Mpv>,
 
     needs_render: Arc<AtomicBool>,
+    standby: Arc<AtomicBool>,
     egui_ctx: egui::Context,
     get_proc_address: Option<GlProcAddressFn>,
 
@@ -196,6 +197,7 @@ impl SlotRuntime {
             fbo: None,
             mpv: Box::new(mpv),
             needs_render: Arc::new(AtomicBool::new(false)),
+            standby: Arc::new(AtomicBool::new(false)),
             egui_ctx,
             get_proc_address,
             current_request: None,
@@ -447,10 +449,13 @@ impl SlotRuntime {
             .map_err(|err| format!("failed to create mpv OpenGL render context: {err:?}"))?;
 
         let needs_render = Arc::clone(&self.needs_render);
+        let standby = Arc::clone(&self.standby);
         let egui_ctx = self.egui_ctx.clone();
         render_ctx.set_update_callback(move || {
             needs_render.store(true, Ordering::Release);
-            egui_ctx.request_repaint();
+            if !standby.load(Ordering::Acquire) {
+                egui_ctx.request_repaint();
+            }
         });
 
         self.render_ctx = Some(render_ctx);
@@ -571,7 +576,7 @@ impl SlotRuntime {
             return;
         };
 
-        if !suspend_mpv_render {
+        if !suspend_mpv_render && !self.standby.load(Ordering::Acquire) {
             let update_requested = self.needs_render.swap(false, Ordering::AcqRel);
             let mut should_draw_mpv = fbo_recreated && self.has_frame;
 
@@ -662,6 +667,9 @@ pub struct MpvPlayerManager {
     egui_ctx: egui::Context,
     get_proc_address: Option<GlProcAddressFn>,
     slots: Vec<Arc<Mutex<SlotRuntime>>>,
+    standby_flags: Vec<Arc<AtomicBool>>,
+    needs_render_flags: Vec<Arc<AtomicBool>>,
+    last_requests: Vec<Option<StreamRequest>>,
     init_error: Option<String>,
 }
 
@@ -671,6 +679,9 @@ impl MpvPlayerManager {
             egui_ctx,
             get_proc_address,
             slots: Vec::new(),
+            standby_flags: Vec::new(),
+            needs_render_flags: Vec::new(),
+            last_requests: Vec::new(),
             init_error: None,
         }
     }
@@ -678,7 +689,11 @@ impl MpvPlayerManager {
     fn ensure_slot_count(&mut self, count: usize) {
         while self.slots.len() < count {
             match SlotRuntime::new(self.egui_ctx.clone(), self.get_proc_address.clone()) {
-                Ok(runtime) => self.slots.push(Arc::new(Mutex::new(runtime))),
+                Ok(runtime) => {
+                    self.standby_flags.push(Arc::clone(&runtime.standby));
+                    self.needs_render_flags.push(Arc::clone(&runtime.needs_render));
+                    self.slots.push(Arc::new(Mutex::new(runtime)));
+                }
                 Err(err) => {
                     error!("{err}");
                     self.init_error = Some(err);
@@ -689,6 +704,11 @@ impl MpvPlayerManager {
     }
 
     pub fn sync_slots(&mut self, requests: &[Option<StreamRequest>]) {
+        if self.last_requests.as_slice() == requests {
+            return;
+        }
+        self.last_requests = requests.to_vec();
+
         let needed = requests
             .iter()
             .enumerate()
@@ -753,6 +773,34 @@ impl MpvPlayerManager {
         slot.mpv
             .command("screenshot-to-file", &[path_str, "video"])
             .map_err(|err| format!("libmpv screenshot failed: {err}"))
+    }
+
+    pub fn set_slot_standby(&mut self, slot_idx: usize, standby: bool) {
+        if let Some(flag) = self.standby_flags.get(slot_idx) {
+            let prev = flag.swap(standby, Ordering::AcqRel);
+            if prev && !standby {
+                if let Some(nr) = self.needs_render_flags.get(slot_idx) {
+                    nr.store(true, Ordering::Release);
+                }
+                self.egui_ctx.request_repaint();
+            }
+        }
+    }
+
+    pub fn set_all_standby(&mut self, standby: bool) {
+        let mut woke_any = false;
+        for (idx, flag) in self.standby_flags.iter().enumerate() {
+            let prev = flag.swap(standby, Ordering::AcqRel);
+            if prev && !standby {
+                if let Some(nr) = self.needs_render_flags.get(idx) {
+                    nr.store(true, Ordering::Release);
+                }
+                woke_any = true;
+            }
+        }
+        if woke_any {
+            self.egui_ctx.request_repaint();
+        }
     }
 
     pub fn poll(&mut self) {
