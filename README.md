@@ -47,6 +47,7 @@ Pre-built packages for Linux and Windows (along with `SHA256SUMS.txt`) are publi
 - **Double-click any camera** to maximize it instantaneously without reconnecting (`Esc` or double-click again to restore), while hidden slots suspend OpenGL rendering and UI repaints.
 - **Picture-in-Picture (PiP) mode** (`P`, top-bar **PiP** button, or `Right-click → Picture-in-Picture`): turns OpenNVD into a compact, borderless, draggable & aspect-locked floating single-camera monitor (opens at `640×360` in the bottom-left corner, restores previous window size/state on exit) with hover-only controls (switch channel, toggle `Main`/`Extra`, snapshot, restore) and `Ctrl+Scroll` scaling, automatically pausing the other slots to save CPU/GPU/bandwidth. Includes native Always-on-Top on Windows/X11 and a one-click **KDE Plasma Wayland KWin Overlay Rule** so PiP floats above fullscreen apps (such as Remmina).
 - **Smart background power saving**: suspends OpenGL rendering & UI repaint wakeups immediately when minimized/occluded (for instant 0 ms resume) and automatically pauses idle live RTSP streams after 60 seconds hidden to drop CPU, GPU, and network usage to zero.
+- **Automatic Keep Screen Awake** (enabled by default in **NVR Settings → Display & Power**): prevents the display from turning off due to inactivity while live cameras are visibly playing on screen (including PiP), using native session inhibitors (Linux D-Bus `ScreenSaver` / `PowerManagement` / XDG Portal and Windows `SetThreadExecutionState`), automatically restoring OS power settings when minimized, hidden, switched to Recordings, or closed.
 - **Bounded auto-retries** (stops retrying disconnected/empty channels after 3 attempts and presents a manual **Retry** button).
 - **Instant native-resolution PNG Snapshots** (`Right-click → Save Snapshot (.png)` → `Pictures/OpenNVD`).
 - **Auto-connect in background** to fetch recorder model (`updateSerial`), NVR clock, and channel names via Intelbras/Dahua HTTP CGI Digest Authentication.
@@ -100,7 +101,8 @@ src/
     ├── mod.rs           # UI module exports
     ├── layout.rs        # Responsive 1..4 slot geometry, draggable dividers & aspect fitting
     ├── pip_kde.rs       # KDE Plasma Wayland KWin Overlay window rule helper for PiP
-    └── playback.rs      # Recordings view (calendar, 24h timeline, hybrid scrubber, export UI)
+    ├── playback.rs      # Recordings view (calendar, 24h timeline, hybrid scrubber, export UI)
+    └── screen_awake.rs  # Cross-platform display sleep inhibitor (Linux D-Bus & Windows)
 
 assets/                  # Round SVG/PNG/ICO app icons, .desktop entry & AppStream MetaInfo
 packaging/               # Fedora .rpm, Debian/Ubuntu .deb, Linux tarball & Windows Inno Setup scripts

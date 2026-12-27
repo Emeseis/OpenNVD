@@ -53,6 +53,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.3" date="2026-12-27">
+      <description>
+        <p>Added automatic display sleep inhibition while live cameras are visibly displayed (including Picture-in-Picture), restoring normal system power settings when minimized, hidden, or closed, with a Settings toggle enabled by default.</p>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-23">
       <description>
         <p>Added single-camera Picture-in-Picture mode with KDE Plasma Wayland overlay support, aspect-locked resizing, Ctrl+Scroll scaling, and background power-saving standby.</p>
