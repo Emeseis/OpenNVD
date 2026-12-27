@@ -47,6 +47,10 @@ impl Default for NvrConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Root persisted application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -56,6 +60,9 @@ pub struct AppConfig {
     /// Last Picture-in-Picture window inner size `[width, height]` in logical points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pip_size: Option<[f32; 2]>,
+    /// Prevent the display from sleeping while live cameras are visibly displayed.
+    #[serde(default = "default_true")]
+    pub keep_screen_awake: bool,
 }
 
 impl Default for AppConfig {
@@ -65,6 +72,7 @@ impl Default for AppConfig {
             active_preset_index: 0,
             presets: Preset::defaults(),
             pip_size: None,
+            keep_screen_awake: true,
         }
     }
 }
@@ -143,5 +151,25 @@ mod tests {
         assert!(encoded_some.contains("pip_size"));
         let decoded: AppConfig = toml::from_str(&encoded_some).expect("deserialize some");
         assert_eq!(decoded.pip_size, Some([480.0, 270.0]));
+    }
+
+    #[test]
+    fn keep_screen_awake_defaults_to_true_for_legacy_configs_and_roundtrips() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.keep_screen_awake);
+
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize default");
+        let legacy: String = encoded
+            .lines()
+            .filter(|line| !line.starts_with("keep_screen_awake"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let decoded_legacy: AppConfig = toml::from_str(&legacy).expect("deserialize legacy");
+        assert!(decoded_legacy.keep_screen_awake);
+
+        cfg.keep_screen_awake = false;
+        let encoded_false = toml::to_string_pretty(&cfg).expect("serialize false");
+        let decoded_false: AppConfig = toml::from_str(&encoded_false).expect("deserialize false");
+        assert!(!decoded_false.keep_screen_awake);
     }
 }

@@ -24,6 +24,7 @@ use crate::ui::pip_kde::{
     trigger_kwin_reconfigure_async,
 };
 use crate::ui::playback::RecordingsState;
+use crate::ui::screen_awake::ScreenAwakeInhibitor;
 
 const NORMAL_MIN_WINDOW_SIZE: egui::Vec2 = egui::vec2(800.0, 480.0);
 const DEFAULT_NORMAL_WINDOW_SIZE: egui::Vec2 = egui::vec2(1280.0, 720.0);
@@ -41,6 +42,7 @@ const PIP_SNAP_DEBOUNCE: Duration = Duration::from_millis(80);
 const PIP_COMPOSITOR_RESIZE_IDLE: Duration = Duration::from_millis(300);
 const PIP_TOAST_DURATION: Duration = Duration::from_secs(4);
 const BACKGROUND_DISCONNECT_DELAY: Duration = Duration::from_secs(60);
+const SCREEN_AWAKE_HIDDEN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -161,6 +163,7 @@ pub struct OpenNvdApp {
     kde_pip_rule_installed: bool,
     window_hidden_since: Option<Instant>,
     background_streams_paused: bool,
+    screen_awake: ScreenAwakeInhibitor,
     player: PlayerManager,
     playback_player: PlaybackPlayer,
     recordings: RecordingsState,
@@ -216,6 +219,7 @@ impl OpenNvdApp {
             kde_pip_rule_installed: kde_rule,
             window_hidden_since: None,
             background_streams_paused: false,
+            screen_awake: ScreenAwakeInhibitor::new(),
             player,
             playback_player,
             recordings: RecordingsState::new(),
@@ -633,7 +637,50 @@ impl OpenNvdApp {
     /// Saves NVR connection settings without overwriting unrelated unsaved preset edits.
     fn save_nvr_settings(&mut self) {
         self.saved_config.nvr = self.config.nvr.clone();
+        self.saved_config.keep_screen_awake = self.config.keep_screen_awake;
         self.persist_saved_config(Some("Saved NVR settings".to_owned()));
+    }
+
+    /// Persists the `keep_screen_awake` toggle immediately without disturbing unsaved preset edits.
+    fn save_keep_screen_awake(&mut self) {
+        self.saved_config.keep_screen_awake = self.config.keep_screen_awake;
+        if !self.config.keep_screen_awake {
+            self.screen_awake.set_active(false);
+        }
+        let msg = if self.config.keep_screen_awake {
+            "Keep screen awake enabled"
+        } else {
+            "Keep screen awake disabled"
+        };
+        self.persist_saved_config(Some(msg.to_owned()));
+    }
+
+    /// Returns `true` when at least one currently visible live camera stream is actively playing.
+    fn has_active_live_cameras(&self) -> bool {
+        if self.view_mode != ViewMode::Live || self.config.nvr.password.is_empty() {
+            return false;
+        }
+        if let Some(pip) = &self.pip {
+            return matches!(
+                self.player.slot_snapshot(pip.slot_idx).status,
+                PlaybackStatus::Playing
+            );
+        }
+        if let Some(max_idx) = self.maximized_slot {
+            return matches!(
+                self.player.slot_snapshot(max_idx).status,
+                PlaybackStatus::Playing
+            );
+        }
+        let Some(preset) = self.config.active_preset() else {
+            return false;
+        };
+        (0..preset.layout.slot_count()).any(|slot_idx| {
+            matches!(
+                self.player.slot_snapshot(slot_idx).status,
+                PlaybackStatus::Playing
+            )
+        })
     }
 
     /// Reorders presets and persists the new order immediately without committing unsaved
@@ -1941,6 +1988,7 @@ impl OpenNvdApp {
         let mut open = self.show_settings;
         let mut trigger_test = false;
         let mut trigger_save = false;
+        let mut trigger_keep_awake_save = false;
 
         egui::Window::new("NVR Connection Settings")
             .open(&mut open)
@@ -1997,6 +2045,27 @@ impl OpenNvdApp {
                     }
                 });
 
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(RichText::new("Display & Power").strong());
+                if ui
+                    .checkbox(
+                        &mut self.config.keep_screen_awake,
+                        "Keep screen awake while watching live cameras",
+                    )
+                    .changed()
+                {
+                    trigger_keep_awake_save = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Prevents automatic screen sleep while live cameras are visible \
+                         (including PiP). Restores system power settings when minimized or closed.",
+                    )
+                    .small()
+                    .weak(),
+                );
+
                 if self.is_kde_wayland {
                     ui.add_space(8.0);
                     ui.separator();
@@ -2039,6 +2108,9 @@ impl OpenNvdApp {
         self.show_settings = open;
         if trigger_test {
             self.start_nvr_probe(ctx.clone());
+        }
+        if trigger_keep_awake_save {
+            self.save_keep_screen_awake();
         }
         if trigger_save {
             self.save_nvr_settings();
@@ -3027,6 +3099,16 @@ impl eframe::App for OpenNvdApp {
         self.playback_player.set_render_suspended(true);
 
         let hidden_since = *self.window_hidden_since.get_or_insert_with(Instant::now);
+        let explicitly_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+
+        if !self.config.keep_screen_awake
+            || explicitly_minimized
+            || hidden_since.elapsed() >= SCREEN_AWAKE_HIDDEN_GRACE
+        {
+            self.screen_awake.set_active(false);
+        } else if self.screen_awake.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         // Keep PiP camera running if the compositor transiently reports occluded; for the normal
         // window, enter lightweight standby immediately and disconnect streams after 60s hidden.
@@ -3119,6 +3201,11 @@ impl eframe::App for OpenNvdApp {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
 
+        let keep_awake = self.config.keep_screen_awake
+            && !ui.input(|i| i.viewport().minimized == Some(true))
+            && self.has_active_live_cameras();
+        self.screen_awake.set_active(keep_awake);
+
         if self.pip.is_some() {
             self.draw_pip_view(ui);
             return;
@@ -3143,6 +3230,7 @@ impl eframe::App for OpenNvdApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.screen_awake.shutdown();
         if let Some(pip) = self.pip.take()
             && pip.size_settled
             && pip.user_resized
